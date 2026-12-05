@@ -5,9 +5,9 @@ mod tls;
 
 use mumbleut_crypt::CryptState;
 use mumbleut_proto::{
-    decode_tcp_frame, decode_udp, encode_tcp_frame, encode_udp_ping, encode_udp_voice,
-    Authenticate, ControlMessage, CryptSetup, Ping, TextMessage, UserState, Version, MSG_PING,
-    MSG_UDP_TUNNEL,
+    decode_tcp_frame, decode_udp, encode_tcp_frame, encode_udp_ping, encode_udp_ping_legacy,
+    encode_udp_voice, encode_udp_voice_legacy, Authenticate, ControlMessage, CryptSetup, Ping,
+    TextMessage, UserState, Version, MSG_PING, MSG_UDP_TUNNEL, PROTOCOL_VERSION_V1,
 };
 use rustls::pki_types::ServerName;
 use rustls::StreamOwned;
@@ -194,6 +194,7 @@ fn run_inner(
     let mut _current_channel = 0u32;
     let mut connected = false;
     let mut udp_ok = false;
+    let mut legacy_udp = false;
     let mut last_udp_probe: Option<Instant> = None;
     let mut last_udp_rx: Option<Instant> = None;
     let mut buf = Vec::new();
@@ -320,6 +321,9 @@ fn run_inner(
                         "[mumble] server sync session={} bandwidth={}",
                         sync.session, sync.max_bandwidth
                     );
+                    if !udp_ok {
+                        let _ = events.send(Event::UdpReady(false));
+                    }
                     let _ = events.send(Event::Connected {
                         session: sync.session,
                         welcome: sync.welcome_text,
@@ -334,8 +338,16 @@ fn run_inner(
                         reason: denied.reason,
                     });
                 }
+                ControlMessage::Version(version) => {
+                    legacy_udp =
+                        version.version_v1 != 0 && version.version_v1 < PROTOCOL_VERSION_V1;
+                    eprintln!(
+                        "[mumble] server version v1=0x{:08x}; UDP format={}",
+                        version.version_v1,
+                        if legacy_udp { "legacy" } else { "protobuf" }
+                    );
+                }
                 ControlMessage::Ping(_)
-                | ControlMessage::Version(_)
                 | ControlMessage::CodecVersion(_)
                 | ControlMessage::ServerConfig
                 | ControlMessage::SuggestConfig
@@ -386,9 +398,14 @@ fn run_inner(
                 .unwrap_or(true)
         {
             let timestamp = connection_started.elapsed().as_micros() as u64;
+            let ping_packet = if legacy_udp {
+                encode_udp_ping_legacy(timestamp)
+            } else {
+                encode_udp_ping(timestamp)
+            };
             if let Some(pkt) = crypt
                 .as_mut()
-                .and_then(|state| state.encrypt(&encode_udp_ping(timestamp)))
+                .and_then(|state| state.encrypt(&ping_packet))
             {
                 let _ = udp.send(&pkt);
             }
@@ -483,7 +500,11 @@ fn run_inner(
                     if self_mute || self_deaf {
                         continue;
                     }
-                    let packet = encode_udp_voice(0, voice_seq, &opus, terminator);
+                    let packet = if legacy_udp {
+                        encode_udp_voice_legacy(0, voice_seq, &opus, terminator)
+                    } else {
+                        encode_udp_voice(0, voice_seq, &opus, terminator)
+                    };
                     voice_seq = voice_seq.wrapping_add(1);
                     let outn = VOICE_OUT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                     if outn <= 3 || outn % 100 == 0 {
