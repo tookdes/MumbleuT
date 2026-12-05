@@ -29,30 +29,50 @@ Page {
 
     Rectangle {
         anchors.fill: parent
-        color: "#0b151a"
+        color: "#0d1318"
     }
 
-    Label {
+    Column {
         anchors.centerIn: parent
         width: parent.width - units.gu(6)
-        wrapMode: Text.WordWrap
-        horizontalAlignment: Text.AlignHCenter
+        spacing: units.gu(1)
         visible: page.appRoot && page.appRoot.servers.length === 0
-        color: "#7f93a0"
-        text: T.tr(page.appRoot, "暂无服务器") + "\n" + T.tr(page.appRoot, "点右上角添加一台 Murmur / mumble-server。")
-        objectName: "emptyServersLabel"
+
+        Label {
+            objectName: "emptyServersLabel"
+            width: parent.width
+            horizontalAlignment: Text.AlignHCenter
+            color: "#edf2f5"
+            font.bold: true
+            font.pixelSize: FontUtils.sizeToPixels("large")
+            text: T.tr(page.appRoot, "暂无服务器")
+        }
+        Label {
+            width: parent.width
+            wrapMode: Text.WordWrap
+            horizontalAlignment: Text.AlignHCenter
+            color: "#8ba0ae"
+            font.pixelSize: FontUtils.sizeToPixels("small")
+            text: T.tr(page.appRoot, "点右上角 + 添加一台 Murmur 服务器。")
+        }
     }
 
     ListView {
         id: list
         objectName: "serverList"
-        anchors.fill: parent
-        anchors.topMargin: header.height
+        anchors.top: parent.top
+        anchors.topMargin: header.height + units.gu(1)
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.bottom: swipeHint.top
         model: page.appRoot ? page.appRoot.servers : []
         clip: true
+        spacing: units.gu(1)
+
         delegate: ListItem {
-            height: units.gu(8)
-            color: "#0b151a"
+            height: units.gu(8.6)
+            color: "transparent"
+            divider.visible: false
             leadingActions: ListItemActions {
                 actions: [
                     Action {
@@ -75,16 +95,78 @@ Page {
                     }
                 ]
             }
-            ListItemLayout {
-                title.text: modelData.name && modelData.name.length ? modelData.name : modelData.host
-                title.color: "#f2f7f8"
-                subtitle.text: modelData.host + ":" + modelData.port + " · " + modelData.username
-                subtitle.color: "#7f93a0"
+
+            Rectangle {
+                anchors.fill: parent
+                anchors.leftMargin: units.gu(1.5)
+                anchors.rightMargin: units.gu(1.5)
+                radius: units.gu(1)
+                color: "#151f27"
+                border.width: units.dp(1)
+                border.color: "#233340"
+
+                Column {
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.left: parent.left
+                    anchors.right: connectBadge.left
+                    anchors.leftMargin: units.gu(1.5)
+                    anchors.rightMargin: units.gu(1)
+                    spacing: units.gu(0.35)
+
+                    Label {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: modelData.name && modelData.name.length ? modelData.name : modelData.host
+                        color: "#edf2f5"
+                        font.bold: true
+                        font.pixelSize: FontUtils.sizeToPixels("medium")
+                    }
+                    Label {
+                        width: parent.width
+                        elide: Text.ElideRight
+                        text: modelData.host + ":" + modelData.port + " · " + modelData.username
+                        color: "#8ba0ae"
+                        font.pixelSize: FontUtils.sizeToPixels("small")
+                    }
+                }
+
+                Rectangle {
+                    id: connectBadge
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.right: parent.right
+                    anchors.rightMargin: units.gu(1.5)
+                    width: connectLbl.implicitWidth + units.gu(2)
+                    height: units.gu(3.4)
+                    radius: units.gu(0.6)
+                    color: "#16303b"
+                    border.width: units.dp(1)
+                    border.color: "#2a5666"
+
+                    Label {
+                        id: connectLbl
+                        anchors.centerIn: parent
+                        text: T.tr(page.appRoot, "连接")
+                        color: "#4cd3e8"
+                        font.pixelSize: FontUtils.sizeToPixels("small")
+                    }
+                }
             }
+
             MouseArea {
                 anchors.fill: parent
                 onClicked: page.appRoot.connectServer(modelData.id)
             }
         }
+    }
+
+    Label {
+        id: swipeHint
+        anchors.bottom: parent.bottom
+        anchors.bottomMargin: units.gu(1.5)
+        anchors.horizontalCenter: parent.horizontalCenter
+        visible: page.appRoot && page.appRoot.servers.length > 0
+        color: "#5e7686"
+        font.pixelSize: FontUtils.sizeToPixels("x-small")
+        text: T.tr(page.appRoot, "左滑编辑 · 右滑删除")
     }
 }

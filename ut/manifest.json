@@ -1,8 +1,8 @@
 {
     "name": "com.tooktang.mumbleut",
     "title": "Mumble",
-    "version": "0.1.10",
-    "description": "Mumble voice client for Ubuntu Touch: Murmur / mumble-server, Opus, PTT.",
+    "version": "0.1.11",
+    "description": "Mumble voice client for Ubuntu Touch: Murmur / mumble-server, Opus, PTT, VAD, continuous transmit.",
     "maintainer": "MumbleuT maintainers <maintainers@example.invalid>",
     "framework": "ubuntu-sdk-16.04",
     "architecture": "armhf",
@@ -11,6 +11,5 @@
             "apparmor": "apparmor/apparmor.json",
             "desktop": "MumbleuT.desktop"
         }
-    },
-    "icon": "assets/icon.png"
+    }
 }

@@ -10,7 +10,7 @@ MainView {
     anchorToKeyboard: true
     width: units.gu(50)
     height: units.gu(90)
-    backgroundColor: "#0b151a"
+    backgroundColor: "#0d1318"
 
     property var servers: []
     property var channels: []
@@ -20,6 +20,8 @@ MainView {
     property string status: "disconnected"
     property string errorMessage: ""
     property string welcome: ""
+    property string serverName: ""
+    property int session: 0
     property int currentChannel: 0
     property bool selfMute: false
     property bool selfDeaf: false
@@ -62,7 +64,7 @@ MainView {
     Rectangle {
         anchors.fill: parent
         z: -1
-        color: "#0b151a"
+        color: "#0d1318"
     }
 
     function refreshState(cb) {
@@ -73,6 +75,8 @@ MainView {
                 root.status = data.status || "disconnected"
                 root.errorMessage = data.error || ""
                 root.welcome = data.welcome || ""
+                root.serverName = data.serverName || ""
+                root.session = data.session || 0
                 root.currentChannel = data.currentChannel || 0
                 root.selfMute = !!data.selfMute
                 root.selfDeaf = !!data.selfDeaf
@@ -136,7 +140,7 @@ MainView {
             root.showCert()
         } else if (root.status === "connected" || root.status === "connecting") {
             if (root.currentPage !== "channels" && root.currentPage !== "chat"
-                    && root.currentPage !== "cert") {
+                    && root.currentPage !== "cert" && root.currentPage !== "settings") {
                 root.showChannels()
             }
         }
@@ -160,7 +164,7 @@ MainView {
             horizontalAlignment: Text.AlignHCenter
             visible: root.bootError.length > 0
             text: root.bootError
-            color: "#f2f7f8"
+            color: "#edf2f5"
         }
     }
 
