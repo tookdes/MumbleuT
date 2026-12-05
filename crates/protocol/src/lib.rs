@@ -178,6 +178,12 @@ fn run_inner(
         opus: true,
     };
     write_msg(&mut stream, mumbleut_proto::MSG_AUTHENTICATE, &auth.encode())?;
+    // The TLS handshake has completed. From here on use a short control read
+    // timeout so Shutdown/reconnect cannot block behind the initial 12 s timeout.
+    stream
+        .sock
+        .set_read_timeout(Some(Duration::from_millis(200)))
+        .ok();
 
     let udp = UdpSocket::bind("0.0.0.0:0").map_err(|e| format!("udp bind: {e}"))?;
     udp.connect(addr).ok();
