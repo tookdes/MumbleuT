@@ -1,0 +1,17 @@
+# Rust build output
+/target
+**/*.rs.bk
+*.d
+
+# click packaging output
+/ut/pkgroot
+/ut/dist
+*.click
+
+# python / editor / OS cruft
+**/*.pyc
+__pycache__/
+.cargo-ok
+.DS_Store
+*.swp
+*.log

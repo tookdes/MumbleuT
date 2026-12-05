@@ -1,0 +1,9 @@
+[package]
+name = "mumbleut-crypt"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+aes = "0.8"
+cipher = "0.4"

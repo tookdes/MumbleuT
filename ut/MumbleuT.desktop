@@ -1,0 +1,9 @@
+[Desktop Entry]
+Name=Mumble
+Comment=Low-latency voice chat
+Exec=bin/mumbleut
+Icon=assets/icon.png
+Terminal=false
+Type=Application
+X-Ubuntu-Touch=true
+X-Ubuntu-Splash-Color=#0b151a
