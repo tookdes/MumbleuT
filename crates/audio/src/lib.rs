@@ -772,6 +772,21 @@ mod tests {
     }
 
     #[test]
+    fn pulse_buffer_attr_matches_libpulse() {
+        assert_eq!(std::mem::size_of::<PaBufferAttr>(), 20);
+        assert_eq!(std::mem::offset_of!(PaBufferAttr, maxlength), 0);
+        assert_eq!(std::mem::offset_of!(PaBufferAttr, tlength), 4);
+        assert_eq!(std::mem::offset_of!(PaBufferAttr, prebuf), 8);
+        assert_eq!(std::mem::offset_of!(PaBufferAttr, minreq), 12);
+        assert_eq!(std::mem::offset_of!(PaBufferAttr, fragsize), 16);
+    }
+
+    #[test]
+    fn diagnostic_encoder_rejects_short_pcm() {
+        assert!(encode_opus_20ms(&[0i16; 10]).is_empty());
+    }
+
+    #[test]
     fn pulse_sample_spec_matches_libpulse() {
         assert_eq!(std::mem::size_of::<PaSampleSpec>(), 12);
         assert_eq!(std::mem::offset_of!(PaSampleSpec, format), 0);
