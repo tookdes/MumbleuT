@@ -761,6 +761,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "requires a live PulseAudio server and device"]
     fn pulse_simple_opens_stereo_48k() {
         let spec = playback_spec();
         let name = CString::new("MumbleuT-test").unwrap();
