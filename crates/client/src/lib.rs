@@ -105,7 +105,8 @@ pub enum ConnStatus {
 
 struct LiveConn {
     commands: Sender<Command>,
-    _thread: JoinHandle<()>,
+    protocol_thread: JoinHandle<()>,
+    forward_thread: JoinHandle<()>,
 }
 
 struct Inner {
@@ -131,18 +132,17 @@ struct Inner {
     client_cert_pem: String,
     client_key_pem: String,
     live: Option<LiveConn>,
+    generation: u64,
 }
 
 impl Inner {
     fn persist(&self) {
         let _ = std::fs::create_dir_all(&self.data_dir);
-        let path = self.data_dir.join("bookmarks.json");
         if let Ok(body) = serde_json::to_string_pretty(&self.bookmarks) {
-            let _ = std::fs::write(path, body);
+            let _ = atomic_write_private(&self.data_dir.join("bookmarks.json"), body.as_bytes());
         }
-        let path = self.data_dir.join("settings.json");
         if let Ok(body) = serde_json::to_string_pretty(&self.settings) {
-            let _ = std::fs::write(path, body);
+            let _ = atomic_write_private(&self.data_dir.join("settings.json"), body.as_bytes());
         }
     }
 }
@@ -150,8 +150,8 @@ impl Inner {
 pub struct App {
     inner: Mutex<Inner>,
     audio: AudioEngine,
-    events_tx: Sender<Event>,
-    events_rx: Mutex<mpsc::Receiver<Event>>,
+    events_tx: Sender<(u64, Event)>,
+    events_rx: Mutex<mpsc::Receiver<(u64, Event)>>,
 }
 
 impl App {
@@ -184,6 +184,7 @@ impl App {
             client_cert_pem: cert_pem,
             client_key_pem: key_pem,
             live: None,
+            generation: 0,
         };
         if mock {
             seed_mock(&mut inner);
@@ -204,7 +205,7 @@ impl App {
                 rx.try_recv().ok()
             };
             match event {
-                Some(event) => self.handle_event(event),
+                Some((generation, event)) => self.handle_event_generation(generation, event),
                 None => break,
             }
         }
@@ -215,13 +216,21 @@ impl App {
     }
 
     pub(crate) fn handle_event(&self, event: Event) {
+        let generation = self.inner.lock().unwrap().generation;
+        self.handle_event_generation(generation, event);
+    }
+
+    fn handle_event_generation(&self, generation: u64, event: Event) {
         let mut start_audio = false;
         let mut stop_audio = false;
         let mut mute_audio: Option<bool> = None;
         let mut deaf_audio: Option<bool> = None;
-        let mut remote: Option<(u32, Vec<u8>, bool)> = None;
+        let mut remote: Option<(u32, u64, Vec<u8>, bool)> = None;
         {
             let mut inner = self.inner.lock().unwrap();
+            if generation != inner.generation {
+                return;
+            }
             match event {
                 Event::UntrustedCertificate {
                     fingerprint_sha256,
@@ -291,6 +300,7 @@ impl App {
                 Event::UserRemove { session } => {
                     inner.users.remove(&session);
                     inner.talking.remove(&session);
+                    self.audio.remove_remote(session);
                 }
                 Event::Text(text) => {
                     let actor = text
@@ -309,11 +319,12 @@ impl App {
                 }
                 Event::Talking {
                     session,
+                    sequence,
                     opus,
                     terminator,
                 } => {
                     inner.talking.insert(session, now_secs());
-                    remote = Some((session, opus, terminator));
+                    remote = Some((session, sequence, opus, terminator));
                 }
                 Event::UdpReady(ok) => inner.udp_ok = Some(ok),
                 Event::PermissionDenied { reason } => inner.error = reason,
@@ -332,8 +343,8 @@ impl App {
         if let Some(v) = deaf_audio {
             self.audio.set_deafened(v);
         }
-        if let Some((session, opus, terminator)) = remote {
-            self.audio.push_remote(session, opus, terminator);
+        if let Some((session, sequence, opus, terminator)) = remote {
+            self.audio.push_remote(session, sequence, opus, terminator);
         }
     }
 
@@ -364,6 +375,9 @@ impl App {
             .iter_mut()
             .find(|item| item.id == bookmark.id)
         {
+            if bookmark.fingerprint.is_empty() {
+                bookmark.fingerprint = existing.fingerprint.clone();
+            }
             *existing = bookmark.clone();
         } else {
             inner.bookmarks.push(bookmark.clone());
@@ -417,6 +431,8 @@ impl App {
                 .find(|item| item.id == id)
                 .cloned()
                 .ok_or_else(|| "server not found".to_string())?;
+            inner.generation = inner.generation.wrapping_add(1);
+            let generation = inner.generation;
             inner.connecting_id = Some(id.to_string());
             inner.status = ConnStatus::Connecting;
             inner.error.clear();
@@ -458,12 +474,22 @@ impl App {
                     client_key_pem: Some(inner.client_key_pem.clone()),
                 };
                 let (cmd_tx, cmd_rx) = mpsc::channel();
+                let (proto_events_tx, proto_events_rx) = mpsc::channel();
+                let protocol_thread = std::thread::spawn(move || {
+                    mumbleut_protocol::run(opts, cmd_rx, proto_events_tx)
+                });
                 let events_tx = self.events_tx.clone();
-                let thread =
-                    std::thread::spawn(move || mumbleut_protocol::run(opts, cmd_rx, events_tx));
+                let forward_thread = std::thread::spawn(move || {
+                    while let Ok(event) = proto_events_rx.recv() {
+                        if events_tx.send((generation, event)).is_err() {
+                            break;
+                        }
+                    }
+                });
                 inner.live = Some(LiveConn {
                     commands: cmd_tx,
-                    _thread: thread,
+                    protocol_thread,
+                    forward_thread,
                 });
             }
         }
@@ -472,13 +498,17 @@ impl App {
     }
 
     pub fn disconnect(&self) {
-        {
+        let live = {
             let mut inner = self.inner.lock().unwrap();
-            if let Some(live) = inner.live.take() {
-                let _ = live.commands.send(Command::Shutdown);
-            }
+            inner.generation = inner.generation.wrapping_add(1);
             inner.status = ConnStatus::Disconnected;
             inner.talking.clear();
+            inner.live.take()
+        };
+        if let Some(live) = live {
+            let _ = live.commands.send(Command::Shutdown);
+            let _ = live.protocol_thread.join();
+            let _ = live.forward_thread.join();
         }
         self.audio.stop();
     }
@@ -708,19 +738,65 @@ fn merge_user(dst: &mut UserState, src: &UserState) {
 }
 
 fn load_bookmarks(dir: &Path) -> Vec<ServerBookmark> {
-    let path = dir.join("bookmarks.json");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|body| serde_json::from_str(&body).ok())
-        .unwrap_or_default()
+    load_json_or_backup(&dir.join("bookmarks.json")).unwrap_or_default()
 }
 
 fn load_settings(dir: &Path) -> Settings {
-    let path = dir.join("settings.json");
-    std::fs::read_to_string(path)
-        .ok()
-        .and_then(|body| serde_json::from_str(&body).ok())
-        .unwrap_or_default()
+    load_json_or_backup(&dir.join("settings.json")).unwrap_or_default()
+}
+
+fn load_json_or_backup<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
+    let body = match std::fs::read_to_string(path) {
+        Ok(body) => body,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => {
+            eprintln!("[storage] read {} failed: {error}", path.display());
+            return None;
+        }
+    };
+    match serde_json::from_str(&body) {
+        Ok(value) => Some(value),
+        Err(error) => {
+            let backup = path.with_extension(format!(
+                "{}.corrupt",
+                path.extension().and_then(|v| v.to_str()).unwrap_or("json")
+            ));
+            if let Err(rename_error) = std::fs::rename(path, &backup) {
+                eprintln!(
+                    "[storage] invalid {} ({error}); backup failed: {rename_error}",
+                    path.display()
+                );
+            } else {
+                eprintln!(
+                    "[storage] invalid {} ({error}); preserved as {}",
+                    path.display(),
+                    backup.display()
+                );
+            }
+            None
+        }
+    }
+}
+
+fn atomic_write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let tmp = path.with_extension(format!(
+        "{}.tmp",
+        path.extension().and_then(|v| v.to_str()).unwrap_or("data")
+    ));
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(true)
+        .write(true)
+        .mode(0o600)
+        .open(&tmp)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)?;
+    std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))?;
+    Ok(())
 }
 
 fn load_or_create_client_cert(dir: &Path) -> (String, String) {
@@ -738,8 +814,8 @@ fn load_or_create_client_cert(dir: &Path) -> (String, String) {
         .expect("self-signed client certificate");
     let cert = cert.pem();
     let key = key_pair.serialize_pem();
-    let _ = std::fs::write(&cert_path, &cert);
-    let _ = std::fs::write(&key_path, &key);
+    let _ = atomic_write_private(&cert_path, cert.as_bytes());
+    let _ = atomic_write_private(&key_path, key.as_bytes());
     (cert, key)
 }
 
