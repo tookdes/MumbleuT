@@ -469,6 +469,7 @@ fn capture_loop(
             was_talking = false;
         }
     }
+    capture_ok.store(false, Ordering::SeqCst);
     unsafe {
         opus_encoder_destroy(encoder);
         pa_simple_free(pa);
@@ -627,34 +628,45 @@ fn playback_loop(
                     if terminator {
                         state.reset_spurt();
                     }
-                } else if state.queue.keys().next().copied().map(|seq| seq > expected).unwrap_or(false) {
-                    // We have a later frame, so the expected slot is genuinely
-                    // missing. Conceal exactly this one frame and advance.
-                    state.expected = Some(expected.wrapping_add(1));
-                    state.plc += 1;
-                    if state.plc > PLC_MAX {
-                        state.reset_spurt();
-                        continue;
-                    }
-                    if state.decoder.is_null() {
-                        let mut err = 0;
-                        state.decoder =
-                            unsafe { opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err) };
-                    }
-                    if !state.decoder.is_null() {
-                        let n = unsafe {
-                            opus_decode(
-                                state.decoder,
-                                std::ptr::null(),
-                                0,
-                                pcm.as_mut_ptr(),
-                                FRAME_SAMPLES as c_int,
-                                0,
-                            )
-                        };
-                        if n > 0 {
-                            for i in 0..(n as usize).min(FRAME_SAMPLES) {
-                                mix[i] += i32::from(pcm[i]);
+                } else if state.active {
+                    let later_frame_exists = state
+                        .queue
+                        .keys()
+                        .next()
+                        .copied()
+                        .map(|seq| seq > expected)
+                        .unwrap_or(false);
+                    // Once primed, an absent expected slot is loss. If a later
+                    // packet is already present we know this immediately; if
+                    // the queue ran dry (for example a lost terminator), PLC is
+                    // bounded to 100 ms and then the spurt is reset.
+                    if later_frame_exists || state.queue.is_empty() {
+                        state.expected = Some(expected.wrapping_add(1));
+                        state.plc += 1;
+                        if state.plc > PLC_MAX {
+                            state.reset_spurt();
+                            continue;
+                        }
+                        if state.decoder.is_null() {
+                            let mut err = 0;
+                            state.decoder =
+                                unsafe { opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err) };
+                        }
+                        if !state.decoder.is_null() {
+                            let n = unsafe {
+                                opus_decode(
+                                    state.decoder,
+                                    std::ptr::null(),
+                                    0,
+                                    pcm.as_mut_ptr(),
+                                    FRAME_SAMPLES as c_int,
+                                    0,
+                                )
+                            };
+                            if n > 0 {
+                                for i in 0..(n as usize).min(FRAME_SAMPLES) {
+                                    mix[i] += i32::from(pcm[i]);
+                                }
                             }
                         }
                     }
@@ -687,6 +699,7 @@ fn playback_loop(
         // Do not add a second software clock; the sink/hardware clock is the
         // sole playout clock and therefore cannot drift against Instant.
     }
+    playback_ok.store(false, Ordering::SeqCst);
     unsafe { pa_simple_free(pa) };
 }
 
