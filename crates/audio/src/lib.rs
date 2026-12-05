@@ -225,6 +225,7 @@ pub struct AudioEngine {
     deafened: Arc<AtomicBool>,
     capture_ok: Arc<AtomicBool>,
     playback_ok: Arc<AtomicBool>,
+    mic_talking: Arc<AtomicBool>,
     last_error: Arc<Mutex<String>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
@@ -245,6 +246,7 @@ impl AudioEngine {
             deafened: Arc::new(AtomicBool::new(false)),
             capture_ok: Arc::new(AtomicBool::new(false)),
             playback_ok: Arc::new(AtomicBool::new(false)),
+            mic_talking: Arc::new(AtomicBool::new(false)),
             last_error: Arc::new(Mutex::new(String::new())),
             threads: Mutex::new(Vec::new()),
         }
@@ -256,6 +258,16 @@ impl AudioEngine {
 
     pub fn playback_ok(&self) -> bool {
         self.playback_ok.load(Ordering::SeqCst)
+    }
+
+    /// True while the microphone stream is open (VAD always-on, or PTT held).
+    pub fn mic_open(&self) -> bool {
+        self.capture_ok.load(Ordering::SeqCst)
+    }
+
+    /// True while captured audio is actually being encoded/sent.
+    pub fn mic_talking(&self) -> bool {
+        self.mic_talking.load(Ordering::SeqCst)
     }
 
     pub fn last_error(&self) -> String {
@@ -315,6 +327,7 @@ impl AudioEngine {
         }
         self.capture_ok.store(false, Ordering::SeqCst);
         self.playback_ok.store(false, Ordering::SeqCst);
+        self.mic_talking.store(false, Ordering::SeqCst);
         *self.last_error.lock().unwrap() = String::new();
         let play_rx = {
             let mut slot = self.play_rx.lock().unwrap();
@@ -330,10 +343,11 @@ impl AudioEngine {
         let vad = Arc::clone(&self.vad);
         let muted = Arc::clone(&self.muted);
         let capture_ok = Arc::clone(&self.capture_ok);
+        let mic_talking = Arc::clone(&self.mic_talking);
         let last_error = Arc::clone(&self.last_error);
         let tx = self.capture_tx.clone();
         let capture = thread::spawn(move || {
-            capture_loop(running, ptt, vad, muted, tx, capture_ok, last_error)
+            capture_loop(running, ptt, vad, muted, tx, capture_ok, mic_talking, last_error)
         });
 
         let running = Arc::clone(&self.running);
@@ -380,34 +394,14 @@ fn capture_loop(
     muted: Arc<AtomicBool>,
     tx: Sender<EncodedFrame>,
     capture_ok: Arc<AtomicBool>,
+    mic_talking: Arc<AtomicBool>,
     last_error: Arc<Mutex<String>>,
 ) {
     let spec = playback_spec();
     let attr = capture_attr();
     let name = CString::new("MumbleuT").unwrap();
-    let stream = CString::new("capture").unwrap();
-    let mut error = 0;
-    let pa = unsafe {
-        pa_simple_new(
-            std::ptr::null(),
-            name.as_ptr(),
-            PA_STREAM_RECORD,
-            std::ptr::null(),
-            stream.as_ptr(),
-            &spec,
-            std::ptr::null(),
-            &attr as *const PaBufferAttr as *const c_void,
-            &mut error,
-        )
-    };
-    if pa.is_null() {
-        let msg = format!("capture open failed: {}", pa_error(error));
-        eprintln!("[audio] {msg}");
-        *last_error.lock().unwrap() = msg;
-        return;
-    }
-    eprintln!("[audio] capture open 48000/2");
-    capture_ok.store(true, Ordering::SeqCst);
+    let stream_name = CString::new("MumbleuT voice in").unwrap();
+
     let mut enc_error = 0;
     let encoder = unsafe {
         opus_encoder_create(
@@ -419,21 +413,75 @@ fn capture_loop(
     };
     if encoder.is_null() {
         eprintln!("[audio] opus encoder failed: {enc_error}");
-        unsafe { pa_simple_free(pa) };
-        capture_ok.store(false, Ordering::SeqCst);
         return;
     }
 
+    let mut stream: *mut c_void = std::ptr::null_mut();
     let mut stereo = vec![0i16; FRAME_SAMPLES * PULSE_CHANNELS as usize];
     let mut pcm = vec![0i16; FRAME_SAMPLES];
     let mut encoded = vec![0u8; 400];
     let mut was_talking = false;
     let mut vad_hangover = 0u8;
+
     while running.load(Ordering::SeqCst) {
+        // Microphone is live only when it should be:
+        //  - voice activation: whenever not muted
+        //  - push-to-talk: only while the PTT key is held
+        let want_mic = !muted.load(Ordering::SeqCst)
+            && (vad.load(Ordering::SeqCst) || ptt.load(Ordering::SeqCst));
+
+        if !want_mic {
+            if !stream.is_null() {
+                if was_talking {
+                    let _ = tx.send(EncodedFrame {
+                        opus: Vec::new(),
+                        terminator: true,
+                        sequence_span: 1,
+                    });
+                    was_talking = false;
+                }
+                unsafe { pa_simple_free(stream) };
+                stream = std::ptr::null_mut();
+                capture_ok.store(false, Ordering::SeqCst);
+                mic_talking.store(false, Ordering::SeqCst);
+                eprintln!("[audio] mic closed");
+            }
+            thread::sleep(Duration::from_millis(20));
+            continue;
+        }
+
+        if stream.is_null() {
+            let mut error = 0;
+            stream = unsafe {
+                pa_simple_new(
+                    std::ptr::null(),
+                    name.as_ptr(),
+                    PA_STREAM_RECORD,
+                    std::ptr::null(),
+                    stream_name.as_ptr(),
+                    &spec,
+                    std::ptr::null(),
+                    &attr as *const PaBufferAttr as *const c_void,
+                    &mut error,
+                )
+            };
+            if stream.is_null() {
+                let msg = format!("capture open failed: {}", pa_error(error));
+                eprintln!("[audio] {msg}");
+                *last_error.lock().unwrap() = msg;
+                capture_ok.store(false, Ordering::SeqCst);
+                thread::sleep(Duration::from_millis(300));
+                continue;
+            }
+            eprintln!("[audio] mic open");
+            capture_ok.store(true, Ordering::SeqCst);
+            vad_hangover = 0;
+        }
+
         let mut err = 0;
         let rc = unsafe {
             pa_simple_read(
-                pa,
+                stream,
                 stereo.as_mut_ptr() as *mut c_void,
                 stereo.len() * 2,
                 &mut err,
@@ -443,20 +491,14 @@ fn capture_loop(
             let msg = format!("capture read failed: {}", pa_error(err));
             eprintln!("[audio] {msg}");
             *last_error.lock().unwrap() = msg;
+            unsafe { pa_simple_free(stream) };
+            stream = std::ptr::null_mut();
             capture_ok.store(false, Ordering::SeqCst);
-            break;
-        }
-        if muted.load(Ordering::SeqCst) {
-            if was_talking {
-                let _ = tx.send(EncodedFrame {
-                    opus: Vec::new(),
-                    terminator: true,
-                    sequence_span: 1,
-                });
-                was_talking = false;
-            }
+            mic_talking.store(false, Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(100));
             continue;
         }
+
         for i in 0..FRAME_SAMPLES {
             let left = i32::from(stereo[i * 2]);
             let right = i32::from(stereo[i * 2 + 1]);
@@ -490,9 +532,10 @@ fn capture_loop(
                     sequence_span: sequence_step_from_samples(FRAME_SAMPLES),
                 });
                 if !was_talking {
-                    eprintln!("[audio] capture talking energy={energy}");
+                    eprintln!("[audio] mic talking energy={energy}");
                 }
                 was_talking = true;
+                mic_talking.store(true, Ordering::SeqCst);
             }
         } else if was_talking {
             // Send one final 20 ms Opus frame with the terminator attached,
@@ -520,13 +563,17 @@ fn capture_loop(
                 });
             }
             was_talking = false;
+            mic_talking.store(false, Ordering::SeqCst);
+        } else {
+            mic_talking.store(false, Ordering::SeqCst);
         }
     }
-    capture_ok.store(false, Ordering::SeqCst);
-    unsafe {
-        opus_encoder_destroy(encoder);
-        pa_simple_free(pa);
+    if !stream.is_null() {
+        unsafe { pa_simple_free(stream) };
     }
+    capture_ok.store(false, Ordering::SeqCst);
+    mic_talking.store(false, Ordering::SeqCst);
+    unsafe { opus_encoder_destroy(encoder) };
 }
 
 fn playback_loop(

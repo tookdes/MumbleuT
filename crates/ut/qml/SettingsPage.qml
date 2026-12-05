@@ -64,22 +64,48 @@ Page {
                 spacing: units.gu(1)
                 Rectangle {
                     objectName: "modePtt"
-                    width: units.gu(14)
-                    height: units.gu(4)
+                    width: units.gu(16)
+                    height: units.gu(4.5)
                     radius: units.gu(0.5)
                     color: page.chipColor(page.appRoot && page.appRoot.appSettings.pttMode === "ptt")
-                    Label { anchors.centerIn: parent; text: T.tr(page.appRoot, "按键说话"); color: "#f2f7f8" }
+                    Label {
+                        anchors.centerIn: parent
+                        width: parent.width - units.gu(1)
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: T.tr(page.appRoot, "按键说话")
+                        color: "#f2f7f8"
+                        font.pixelSize: FontUtils.sizeToPixels("small")
+                    }
                     MouseArea { anchors.fill: parent; onClicked: page.patch({ pttMode: "ptt" }) }
                 }
                 Rectangle {
                     objectName: "modeVad"
-                    width: units.gu(14)
-                    height: units.gu(4)
+                    width: units.gu(16)
+                    height: units.gu(4.5)
                     radius: units.gu(0.5)
                     color: page.chipColor(page.appRoot && page.appRoot.appSettings.pttMode === "vad")
-                    Label { anchors.centerIn: parent; text: T.tr(page.appRoot, "语音激活"); color: "#f2f7f8" }
+                    Label {
+                        anchors.centerIn: parent
+                        width: parent.width - units.gu(1)
+                        horizontalAlignment: Text.AlignHCenter
+                        wrapMode: Text.WordWrap
+                        text: T.tr(page.appRoot, "语音激活")
+                        color: "#f2f7f8"
+                        font.pixelSize: FontUtils.sizeToPixels("small")
+                    }
                     MouseArea { anchors.fill: parent; onClicked: page.patch({ pttMode: "vad" }) }
                 }
+            }
+            Label {
+                objectName: "modeHint"
+                width: parent.width
+                wrapMode: Text.WordWrap
+                color: "#9fb3be"
+                font.pixelSize: FontUtils.sizeToPixels("small")
+                text: (page.appRoot && page.appRoot.appSettings.pttMode === "vad")
+                        ? T.tr(page.appRoot, "语音激活：麦克风常开，检测到说话自动发送。")
+                        : T.tr(page.appRoot, "按键说话：只有按住说话键时才开麦。")
             }
 
             Label {

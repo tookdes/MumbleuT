@@ -39,9 +39,20 @@ Page {
             var extra = page.appRoot.udpOk === false
                     ? T.tr(page.appRoot, "TCP 隧道")
                     : T.tr(page.appRoot, "UDP 直连")
-            var mic = page.appRoot.audioCapture ? T.tr(page.appRoot, "麦开") : T.tr(page.appRoot, "麦关")
+            var mic
+            if (page.appRoot.selfMute) {
+                mic = T.tr(page.appRoot, "麦关")
+            } else if (page.appRoot.pttMode === "vad") {
+                mic = page.appRoot.selfTalking
+                        ? T.tr(page.appRoot, "正在说话")
+                        : T.tr(page.appRoot, "麦克风常开")
+            } else {
+                mic = page.appRoot.ptt
+                        ? T.tr(page.appRoot, "正在说话")
+                        : T.tr(page.appRoot, "按住说话")
+            }
             var spk = page.appRoot.audioPlayback ? T.tr(page.appRoot, "喇叭开") : T.tr(page.appRoot, "喇叭关")
-            return T.tr(page.appRoot, "已连接") + " · " + extra + " · " + mic + "/" + spk
+            return T.tr(page.appRoot, "已连接") + " · " + extra + " · " + mic + " · " + spk
         }
         if (page.appRoot.status === "untrusted") return T.tr(page.appRoot, "等待确认证书")
         if (page.appRoot.errorMessage && page.appRoot.errorMessage.length)

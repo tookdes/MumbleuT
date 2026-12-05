@@ -26,6 +26,9 @@ MainView {
     property bool ptt: false
     property bool audioCapture: false
     property bool audioPlayback: false
+    property bool micOpen: false
+    property bool selfTalking: false
+    property string pttMode: "ptt"
     property string audioError: ""
     property var udpOk: null
     property bool mock: false
@@ -76,6 +79,8 @@ MainView {
                 root.ptt = !!data.ptt
                 root.audioCapture = !!data.audioCapture
                 root.audioPlayback = !!data.audioPlayback
+                root.micOpen = !!data.micOpen
+                root.selfTalking = !!data.selfTalking
                 root.audioError = data.audioError || ""
                 root.udpOk = data.udpOk
                 root.mock = !!data.mock
@@ -87,6 +92,10 @@ MainView {
                     root.appSettings = data.settings
                     if (oldLanguage !== root.appSettings.language) root.localeRevision++
                 }
+                root.pttMode = data.pttMode
+                        || (data.settings && data.settings.pttMode)
+                        || (root.appSettings && root.appSettings.pttMode)
+                        || "ptt"
                 if (data.seq > Api.seq) Api.seq = data.seq
                 if (!root.dumpFetched) {
                     root.dumpFetched = true
@@ -275,17 +284,18 @@ MainView {
             // Push only: popping a page that owns TextInput SIGSEGVs the
             // offscreen OSK handler. Real navigation still uses clear().
             if (step === 1) {
-                console.log("[smoke-walk] channels")
-                pageStack.push(channelPageComp)
-            } else if (step === 2) {
                 console.log("[smoke-walk] chat")
                 pageStack.push(chatPageComp)
-            } else if (step === 3) {
+            } else if (step === 2) {
                 console.log("[smoke-walk] cert")
                 pageStack.push(certPageComp)
-            } else if (step === 4) {
+            } else if (step === 3) {
                 console.log("[smoke-walk] edit")
                 pageStack.push(editPageComp)
+            } else if (step === 4) {
+                // Channel last so the dump captures the bottom voice bar.
+                console.log("[smoke-walk] channels")
+                pageStack.push(channelPageComp)
             } else {
                 stop()
                 Api.dumpTree(root)
