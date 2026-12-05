@@ -1,6 +1,6 @@
 //! Session, bookmarks, settings and mock-server facade for MumbleuT.
 
-use mumbleut_audio::AudioEngine;
+use mumbleut_audio::{AudioEngine, TransmitMode};
 use mumbleut_proto::{ChannelState, UserState};
 use mumbleut_protocol::{Command, ConnectOptions, Event};
 use serde::{Deserialize, Serialize};
@@ -190,9 +190,11 @@ impl App {
             seed_mock(&mut inner);
         }
         inner.persist();
+        let audio = AudioEngine::new();
+        audio.set_transmit_mode(TransmitMode::from_str(&inner.settings.ptt_mode));
         Self {
             inner: Mutex::new(inner),
-            audio: AudioEngine::new(),
+            audio,
             events_tx,
             events_rx: Mutex::new(events_rx),
         }
@@ -401,15 +403,16 @@ impl App {
     }
 
     pub fn patch_settings(&self, patch: &serde_json::Value) {
-        let mut vad = None;
+        let mut transmit_mode = None;
         {
             let mut inner = self.inner.lock().unwrap();
             if let Some(language) = patch.get("language").and_then(|v| v.as_str()) {
                 inner.settings.language = language.to_string();
             }
             if let Some(mode) = patch.get("pttMode").and_then(|v| v.as_str()) {
-                inner.settings.ptt_mode = mode.to_string();
-                vad = Some(mode == "vad");
+                let normalized = normalize_ptt_mode(mode);
+                inner.settings.ptt_mode = normalized.to_string();
+                transmit_mode = Some(TransmitMode::from_str(normalized));
             }
             if let Some(vol) = patch.get("inputVolume").and_then(|v| v.as_u64()) {
                 inner.settings.input_volume = vol.min(100) as u8;
@@ -419,14 +422,14 @@ impl App {
             }
             inner.persist();
         }
-        if let Some(on) = vad {
-            self.audio.set_vad(on);
+        if let Some(mode) = transmit_mode {
+            self.audio.set_transmit_mode(mode);
         }
     }
 
     pub fn connect(&self, id: &str) -> Result<(), String> {
         self.disconnect();
-        let vad;
+        let transmit_mode;
         {
             let mut inner = self.inner.lock().unwrap();
             let bookmark = inner
@@ -446,7 +449,7 @@ impl App {
             inner.talking.clear();
             inner.pending_cert = None;
             inner.udp_ok = None;
-            vad = inner.settings.ptt_mode == "vad";
+            transmit_mode = TransmitMode::from_str(&inner.settings.ptt_mode);
 
             if inner.mock {
                 seed_mock(&mut inner);
@@ -497,7 +500,7 @@ impl App {
                 });
             }
         }
-        self.audio.set_vad(vad);
+        self.audio.set_transmit_mode(transmit_mode);
         Ok(())
     }
 
@@ -643,10 +646,23 @@ impl App {
         self.pump();
         let inner = self.inner.lock().unwrap();
         let channels = flatten_channels(&inner);
+        let server_name = inner
+            .connecting_id
+            .as_deref()
+            .and_then(|id| inner.bookmarks.iter().find(|b| b.id == id))
+            .map(|b| {
+                if b.name.trim().is_empty() {
+                    b.host.clone()
+                } else {
+                    b.name.clone()
+                }
+            })
+            .unwrap_or_default();
         serde_json::json!({
             "status": inner.status,
             "error": inner.error,
             "welcome": inner.welcome,
+            "serverName": server_name,
             "session": inner.session,
             "currentChannel": inner.current_channel,
             "selfMute": inner.self_mute,
@@ -748,8 +764,19 @@ fn load_bookmarks(dir: &Path) -> Vec<ServerBookmark> {
     load_json_or_backup(&dir.join("bookmarks.json")).unwrap_or_default()
 }
 
+fn normalize_ptt_mode(mode: &str) -> &'static str {
+    match mode {
+        "vad" => "vad",
+        "continuous" => "continuous",
+        _ => "ptt",
+    }
+}
+
 fn load_settings(dir: &Path) -> Settings {
-    load_json_or_backup(&dir.join("settings.json")).unwrap_or_default()
+    let mut settings: Settings =
+        load_json_or_backup(&dir.join("settings.json")).unwrap_or_default();
+    settings.ptt_mode = normalize_ptt_mode(&settings.ptt_mode).to_string();
+    settings
 }
 
 fn load_json_or_backup<T: for<'de> Deserialize<'de>>(path: &Path) -> Option<T> {
@@ -977,6 +1004,18 @@ mod tests {
         let snap = app.snapshot();
         assert_eq!(snap["currentChannel"], 1);
         assert_eq!(snap["selfMute"], true);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn patch_settings_supports_continuous_mode_and_normalizes_unknown() {
+        let (app, dir) = tmp_app();
+        app.patch_settings(&serde_json::json!({ "pttMode": "continuous" }));
+        assert_eq!(app.snapshot()["pttMode"], "continuous");
+        app.patch_settings(&serde_json::json!({ "pttMode": "vad" }));
+        assert_eq!(app.snapshot()["pttMode"], "vad");
+        app.patch_settings(&serde_json::json!({ "pttMode": "bogus" }));
+        assert_eq!(app.snapshot()["pttMode"], "ptt");
         let _ = std::fs::remove_dir_all(dir);
     }
 

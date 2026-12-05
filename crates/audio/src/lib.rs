@@ -10,7 +10,7 @@ mod pulse_ctl;
 use libc::{c_int, c_void};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CString;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -128,6 +128,35 @@ extern "C" {
     fn pa_strerror(error: c_int) -> *const libc::c_char;
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum TransmitMode {
+    /// Push-to-talk: mic opens and transmits only while the PTT key is held.
+    Ptt = 0,
+    /// Voice activity: mic stays open to monitor input, transmits only when voice exceeds threshold.
+    Vad = 1,
+    /// Continuous: mic stays open and transmits continuously whenever not muted.
+    Continuous = 2,
+}
+
+impl TransmitMode {
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::Vad,
+            2 => Self::Continuous,
+            _ => Self::Ptt,
+        }
+    }
+
+    pub fn from_str(s: &str) -> Self {
+        match s {
+            "vad" => Self::Vad,
+            "continuous" => Self::Continuous,
+            _ => Self::Ptt,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct EncodedFrame {
     pub opus: Vec<u8>,
@@ -220,7 +249,7 @@ pub struct AudioEngine {
     play_rx: Mutex<Option<Receiver<PlayEvent>>>,
     running: Arc<AtomicBool>,
     ptt: Arc<AtomicBool>,
-    vad: Arc<AtomicBool>,
+    transmit_mode: Arc<AtomicU8>,
     muted: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
     capture_ok: Arc<AtomicBool>,
@@ -241,7 +270,7 @@ impl AudioEngine {
             play_rx: Mutex::new(Some(play_rx)),
             running: Arc::new(AtomicBool::new(false)),
             ptt: Arc::new(AtomicBool::new(false)),
-            vad: Arc::new(AtomicBool::new(false)),
+            transmit_mode: Arc::new(AtomicU8::new(TransmitMode::Ptt as u8)),
             muted: Arc::new(AtomicBool::new(false)),
             deafened: Arc::new(AtomicBool::new(false)),
             capture_ok: Arc::new(AtomicBool::new(false)),
@@ -260,7 +289,7 @@ impl AudioEngine {
         self.playback_ok.load(Ordering::SeqCst)
     }
 
-    /// True while the microphone stream is open (VAD always-on, or PTT held).
+    /// True while the microphone stream is open (VAD/Continuous when unmuted, or PTT held).
     pub fn mic_open(&self) -> bool {
         self.capture_ok.load(Ordering::SeqCst)
     }
@@ -278,8 +307,16 @@ impl AudioEngine {
         self.ptt.store(down, Ordering::SeqCst);
     }
 
+    pub fn set_transmit_mode(&self, mode: TransmitMode) {
+        self.transmit_mode.store(mode as u8, Ordering::SeqCst);
+    }
+
     pub fn set_vad(&self, on: bool) {
-        self.vad.store(on, Ordering::SeqCst);
+        self.set_transmit_mode(if on {
+            TransmitMode::Vad
+        } else {
+            TransmitMode::Ptt
+        });
     }
 
     pub fn set_muted(&self, on: bool) {
@@ -340,14 +377,23 @@ impl AudioEngine {
         };
         let running = Arc::clone(&self.running);
         let ptt = Arc::clone(&self.ptt);
-        let vad = Arc::clone(&self.vad);
+        let transmit_mode = Arc::clone(&self.transmit_mode);
         let muted = Arc::clone(&self.muted);
         let capture_ok = Arc::clone(&self.capture_ok);
         let mic_talking = Arc::clone(&self.mic_talking);
         let last_error = Arc::clone(&self.last_error);
         let tx = self.capture_tx.clone();
         let capture = thread::spawn(move || {
-            capture_loop(running, ptt, vad, muted, tx, capture_ok, mic_talking, last_error)
+            capture_loop(
+                running,
+                ptt,
+                transmit_mode,
+                muted,
+                tx,
+                capture_ok,
+                mic_talking,
+                last_error,
+            )
         });
 
         let running = Arc::clone(&self.running);
@@ -390,7 +436,7 @@ impl Drop for AudioEngine {
 fn capture_loop(
     running: Arc<AtomicBool>,
     ptt: Arc<AtomicBool>,
-    vad: Arc<AtomicBool>,
+    transmit_mode: Arc<AtomicU8>,
     muted: Arc<AtomicBool>,
     tx: Sender<EncodedFrame>,
     capture_ok: Arc<AtomicBool>,
@@ -424,11 +470,12 @@ fn capture_loop(
     let mut vad_hangover = 0u8;
 
     while running.load(Ordering::SeqCst) {
-        // Microphone is live only when it should be:
-        //  - voice activation: whenever not muted
-        //  - push-to-talk: only while the PTT key is held
+        // Microphone capture is open when unmuted and either:
+        //  - voice activity / continuous mode is active, or
+        //  - push-to-talk key is currently held.
+        let mode = TransmitMode::from_u8(transmit_mode.load(Ordering::SeqCst));
         let want_mic = !muted.load(Ordering::SeqCst)
-            && (vad.load(Ordering::SeqCst) || ptt.load(Ordering::SeqCst));
+            && (mode != TransmitMode::Ptt || ptt.load(Ordering::SeqCst));
 
         if !want_mic {
             if !stream.is_null() {
@@ -505,16 +552,25 @@ fn capture_loop(
             pcm[i] = ((left + right) / 2) as i16;
         }
         let energy = pcm_energy(&pcm);
-        if vad.load(Ordering::SeqCst) {
-            if energy > 800 {
-                vad_hangover = 15; // 300 ms prevents word-internal VAD chopping.
-            } else {
-                vad_hangover = vad_hangover.saturating_sub(1);
+        let mode = TransmitMode::from_u8(transmit_mode.load(Ordering::SeqCst));
+        let talking = match mode {
+            TransmitMode::Ptt => {
+                vad_hangover = 0;
+                ptt.load(Ordering::SeqCst)
             }
-        } else {
-            vad_hangover = 0;
-        }
-        let talking = ptt.load(Ordering::SeqCst) || vad_hangover > 0;
+            TransmitMode::Vad => {
+                if energy > 800 {
+                    vad_hangover = 15; // 300 ms prevents word-internal VAD chopping.
+                } else {
+                    vad_hangover = vad_hangover.saturating_sub(1);
+                }
+                vad_hangover > 0
+            }
+            TransmitMode::Continuous => {
+                vad_hangover = 0;
+                true
+            }
+        };
         if talking {
             let n = unsafe {
                 opus_encode(
@@ -944,6 +1000,15 @@ mod tests {
         assert_eq!(sequence_step_from_samples(1920), 4);
         assert_eq!(sequence_step_from_samples(2880), 6);
         assert_eq!(sequence_step_from_samples(5760), 12);
+    }
+
+    #[test]
+    fn transmit_mode_parses_all_variants() {
+        assert_eq!(TransmitMode::from_str("ptt"), TransmitMode::Ptt);
+        assert_eq!(TransmitMode::from_str("vad"), TransmitMode::Vad);
+        assert_eq!(TransmitMode::from_str("continuous"), TransmitMode::Continuous);
+        assert_eq!(TransmitMode::from_str("unknown"), TransmitMode::Ptt);
+        assert_eq!(TransmitMode::from_u8(TransmitMode::Continuous as u8), TransmitMode::Continuous);
     }
 
     #[test]
