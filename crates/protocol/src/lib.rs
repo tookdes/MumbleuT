@@ -73,6 +73,7 @@ pub enum Event {
     Text(TextMessage),
     Talking {
         session: u32,
+        sequence: u64,
         opus: Vec<u8>,
         terminator: bool,
     },
@@ -187,9 +188,11 @@ fn run_inner(
     let mut _current_channel = 0u32;
     let mut connected = false;
     let mut udp_ok = false;
-    let mut udp_probes = 0u8;
+    let mut last_udp_probe: Option<Instant> = None;
+    let mut last_udp_rx: Option<Instant> = None;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
+    let connection_started = Instant::now();
     let mut last_ping = Instant::now();
     let mut voice_seq = 0u64;
     let mut self_mute = false;
@@ -213,7 +216,9 @@ fn run_inner(
             let typ = frame.typ;
             buf = rest.to_vec();
             if typ == MSG_UDP_TUNNEL {
-                handle_voice_datagram(&payload, true, &mut crypt, events);
+                // UDPTunnel is already protected by TLS. Its payload is the
+                // raw audio packet and must not be passed through OCB.
+                let _ = handle_voice_datagram(&payload, true, &mut crypt, events);
                 continue;
             }
             match ControlMessage::from_tcp(mumbleut_proto::TcpMessage::new(typ, payload)) {
@@ -229,25 +234,50 @@ fn run_inner(
                     return Err(reason.into());
                 }
                 ControlMessage::CryptSetup(setup) => {
-                    if let Some(state) = CryptState::from_setup(
-                        &setup.key,
-                        &setup.client_nonce,
-                        &setup.server_nonce,
-                    ) {
-                        crypt = Some(state);
-                        udp_ok = false;
-                        udp_probes = 0;
-                    } else if setup.key.is_empty() {
-                        // Server requested a resync: echo our current nonces.
-                        if let Some(ref state) = crypt {
-                            let _ = state;
+                    if !setup.key.is_empty() {
+                        if let Some(state) = CryptState::from_setup(
+                            &setup.key,
+                            &setup.client_nonce,
+                            &setup.server_nonce,
+                        ) {
+                            crypt = Some(state);
+                            if udp_ok {
+                                udp_ok = false;
+                                let _ = events.send(Event::UdpReady(false));
+                            }
+                            last_udp_probe = None;
+                            last_udp_rx = None;
+                        } else {
+                            let message = "invalid full CryptSetup from server".to_string();
+                            eprintln!("[mumble] {message}");
+                            let _ = events.send(Event::Error { message });
                         }
-                        let reply = CryptSetup::default();
-                        write_msg(
-                            &mut stream,
-                            mumbleut_proto::MSG_CRYPT_SETUP,
-                            &reply.encode(),
-                        )?;
+                    } else if !setup.server_nonce.is_empty() {
+                        match crypt.as_mut() {
+                            Some(state) if state.set_server_nonce(&setup.server_nonce) => {
+                                eprintln!("[mumble] UDP decrypt nonce resynchronized");
+                                last_udp_rx = None;
+                            }
+                            _ => {
+                                let message = "invalid server nonce in CryptSetup".to_string();
+                                eprintln!("[mumble] {message}");
+                                let _ = events.send(Event::Error { message });
+                            }
+                        }
+                    } else if setup.client_nonce.is_empty() {
+                        // Empty CryptSetup means the server wants our current
+                        // client/encrypt nonce so it can resynchronize.
+                        if let Some(state) = crypt.as_ref() {
+                            let reply = CryptSetup {
+                                client_nonce: state.client_nonce().to_vec(),
+                                ..CryptSetup::default()
+                            };
+                            write_msg(
+                                &mut stream,
+                                mumbleut_proto::MSG_CRYPT_SETUP,
+                                &reply.encode(),
+                            )?;
+                        }
                     }
                 }
                 ControlMessage::ChannelState(ch) => {
@@ -323,41 +353,59 @@ fn run_inner(
         }
 
         let mut udp_buf = [0u8; 1024];
-        // Drain every datagram currently queued so a burst does not have to
-        // wait one loop iteration per packet.
-        loop {
+        // Drain a bounded burst. This prevents sustained UDP traffic from
+        // starving control messages and locally generated voice commands.
+        for _ in 0..64 {
             match udp.recv(&mut udp_buf) {
                 Ok(n) if n > 0 => {
-                    if !udp_ok {
-                        eprintln!("[mumble] udp path up ({n} bytes)");
+                    if handle_voice_datagram(&udp_buf[..n], false, &mut crypt, events) {
+                        last_udp_rx = Some(Instant::now());
+                        if !udp_ok {
+                            eprintln!("[mumble] udp path up ({n} bytes)");
+                            udp_ok = true;
+                            let _ = events.send(Event::UdpReady(true));
+                        }
                     }
-                    udp_ok = true;
-                    handle_voice_datagram(&udp_buf[..n], false, &mut crypt, events);
                 }
                 _ => break,
             }
         }
 
-        if crypt.is_some() && !udp_ok && udp_probes < 8 && connected {
-            if let Some(pkt) = crypt.as_mut().and_then(|c| c.encrypt(&encode_udp_ping(1))) {
+        // Keep probing for the entire connection. This both keeps the NAT
+        // mapping alive and allows TCP fallback to recover back to UDP.
+        if connected
+            && crypt.is_some()
+            && last_udp_probe
+                .map(|t| t.elapsed() >= Duration::from_millis(500))
+                .unwrap_or(true)
+        {
+            let timestamp = connection_started.elapsed().as_micros() as u64;
+            if let Some(pkt) = crypt
+                .as_mut()
+                .and_then(|state| state.encrypt(&encode_udp_ping(timestamp)))
+            {
                 let _ = udp.send(&pkt);
-                udp_probes += 1;
-                if udp_probes == 8 {
-                    let _ = events.send(Event::UdpReady(false));
-                }
             }
+            last_udp_probe = Some(Instant::now());
         }
-        if udp_ok && udp_probes > 0 && udp_probes < 9 {
-            udp_probes = 9;
-            let _ = events.send(Event::UdpReady(true));
+
+        if udp_ok
+            && last_udp_rx
+                .map(|t| t.elapsed() > Duration::from_secs(3))
+                .unwrap_or(true)
+        {
+            eprintln!("[mumble] udp path timed out; falling back to TCP tunnel");
+            udp_ok = false;
+            let _ = events.send(Event::UdpReady(false));
         }
 
         if last_ping.elapsed() > Duration::from_secs(5) {
             let ping = Ping {
-                timestamp: last_ping.elapsed().as_millis() as u64,
+                timestamp: connection_started.elapsed().as_micros() as u64,
                 good: crypt.as_ref().map(|c| c.good).unwrap_or(0),
                 late: crypt.as_ref().map(|c| c.late).unwrap_or(0),
                 lost: crypt.as_ref().map(|c| c.lost).unwrap_or(0),
+                resync: crypt.as_ref().map(|c| c.resync).unwrap_or(0),
                 ..Ping::default()
             };
             write_msg(&mut stream, MSG_PING, &ping.encode())?;
@@ -441,15 +489,15 @@ fn run_inner(
                             outn
                         );
                     }
-                    if let Some(state) = crypt.as_mut() {
-                        if let Some(encrypted) = state.encrypt(&packet) {
-                            if udp_ok {
+                    if udp_ok {
+                        if let Some(state) = crypt.as_mut() {
+                            if let Some(encrypted) = state.encrypt(&packet) {
                                 let _ = udp.send(&encrypted);
-                            } else {
-                                write_msg(&mut stream, MSG_UDP_TUNNEL, &encrypted)?;
                             }
                         }
                     } else {
+                        // TCP is already TLS-protected. Mumble UDPTunnel
+                        // carries the raw audio packet without OCB encryption.
                         write_msg(&mut stream, MSG_UDP_TUNNEL, &packet)?;
                     }
                 }
@@ -477,21 +525,22 @@ fn handle_voice_datagram(
     tunneled: bool,
     crypt: &mut Option<CryptState>,
     events: &Sender<Event>,
-) {
-    let decrypted = if let Some(state) = crypt.as_mut() {
+) -> bool {
+    let plain = if tunneled {
+        datagram.to_vec()
+    } else if let Some(state) = crypt.as_mut() {
         match state.decrypt(datagram) {
             Some(buf) => buf,
-            None if tunneled => datagram.to_vec(),
-            None => return,
+            None => return false,
         }
-    } else if tunneled {
-        datagram.to_vec()
     } else {
-        return;
+        return false;
     };
-    match decode_udp(&decrypted, true) {
+
+    match decode_udp(&plain, true) {
         mumbleut_proto::UdpPacket::Voice {
             session,
+            sequence,
             opus,
             terminator,
             ..
@@ -499,19 +548,22 @@ fn handle_voice_datagram(
             let n = VOICE_IN_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 3 || n % 100 == 0 {
                 eprintln!(
-                    "[mumble] voice in session={} bytes={} n={}",
+                    "[mumble] voice in session={} seq={} bytes={} n={}",
                     session.unwrap_or(0),
+                    sequence,
                     opus.len(),
                     n
                 );
             }
             let _ = events.send(Event::Talking {
                 session: session.unwrap_or(0),
+                sequence,
                 opus,
                 terminator,
             });
+            true
         }
-        mumbleut_proto::UdpPacket::Ping { .. } => {}
+        mumbleut_proto::UdpPacket::Ping { .. } => true,
         mumbleut_proto::UdpPacket::Unknown(raw) => {
             if !raw.is_empty() {
                 eprintln!(
@@ -520,6 +572,7 @@ fn handle_voice_datagram(
                     raw.len()
                 );
             }
+            false
         }
     }
 }
@@ -550,12 +603,21 @@ mod tests {
 
     #[test]
     fn murmur_self_signed_emits_untrusted_not_blank_disconnect() {
+        let Ok(host) = std::env::var("MUMBLEUT_LIVE_HOST") else {
+            return;
+        };
+        let port = std::env::var("MUMBLEUT_LIVE_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64738);
+        let username = std::env::var("MUMBLEUT_LIVE_USERNAME")
+            .unwrap_or_else(|_| "phablet".into());
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let opts = ConnectOptions {
-            host: "39.98.74.240".into(),
-            port: 50012,
-            username: "phablet".into(),
+            host,
+            port,
+            username,
             password: String::new(),
             tokens: Vec::new(),
             trusted_fingerprints: Vec::new(),
@@ -580,12 +642,21 @@ mod tests {
 
     #[test]
     fn murmur_trusted_fingerprint_gets_past_tls() {
+        let Ok(host) = std::env::var("MUMBLEUT_LIVE_HOST") else {
+            return;
+        };
+        let port = std::env::var("MUMBLEUT_LIVE_PORT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(64738);
+        let username = std::env::var("MUMBLEUT_LIVE_USERNAME")
+            .unwrap_or_else(|_| "phablet".into());
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let opts = ConnectOptions {
-            host: "39.98.74.240".into(),
-            port: 50012,
-            username: "phablet".into(),
+            host: host.clone(),
+            port,
+            username: username.clone(),
             password: String::new(),
             tokens: Vec::new(),
             trusted_fingerprints: Vec::new(),
@@ -608,9 +679,9 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (ev_tx, ev_rx) = mpsc::channel();
         let opts = ConnectOptions {
-            host: "39.98.74.240".into(),
-            port: 50012,
-            username: "phablet".into(),
+            host,
+            port,
+            username,
             password: String::new(),
             tokens: Vec::new(),
             trusted_fingerprints: vec![fingerprint_sha256],
