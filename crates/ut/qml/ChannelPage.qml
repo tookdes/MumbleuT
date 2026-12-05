@@ -61,7 +61,10 @@ Page {
     function buildRows(channels) {
         channels = channels || []
         var rows = []
+        var visited = {}
         function walk(ch, depth) {
+            if (!ch || visited[ch.id] || depth > 64) return
+            visited[ch.id] = true
             rows.push({
                 kind: "channel",
                 id: ch.id,
@@ -104,10 +107,7 @@ Page {
             if (!parentExists || channels[i].id === 0) roots.push(channels[i])
         }
         if (roots.length === 0) roots = channels
-        var seen = {}
         for (var r = 0; r < roots.length; r++) {
-            if (seen[roots[r].id]) continue
-            seen[roots[r].id] = true
             walk(roots[r], 0)
         }
         return rows
