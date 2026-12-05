@@ -28,7 +28,7 @@ echo "== cargo build (release) =="
 cd "$REPO_ROOT"
 if [ "${1:-}" != "--skip-tests" ]; then
     echo "== crate tests =="
-    cargo test -p mumbleut-proto -p mumbleut-crypt -p mumbleut-protocol -p mumbleut-client -p ut
+    cargo test -p mumbleut-proto -p mumbleut-crypt -p mumbleut-protocol -p mumbleut-audio -p mumbleut-client -p ut
 fi
 cargo build --release -p ut
 
@@ -72,5 +72,5 @@ EOF
 echo "== click build =="
 ( cd "$DIST" && click build "$STAGE" )
 CLICK=$(ls "$DIST"/com.tooktang.mumbleut_*.click | head -1)
-click verify "$CLICK" || true
+click verify "$CLICK"
 echo "built $CLICK"
