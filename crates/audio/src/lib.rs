@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const SAMPLE_RATE: i32 = 48000;
 const OPUS_CHANNELS: i32 = 1;
@@ -147,6 +147,7 @@ struct SpeakerState {
     decoder: *mut c_void,
     queue: BTreeMap<u64, (Vec<u8>, bool)>,
     expected: Option<u64>,
+    first_queued: Option<Instant>,
     primed: bool,
     active: bool,
     plc: u32,
@@ -158,6 +159,7 @@ impl SpeakerState {
             decoder: std::ptr::null_mut(),
             queue: BTreeMap::new(),
             expected: None,
+            first_queued: None,
             primed: false,
             active: false,
             plc: 0,
@@ -167,6 +169,7 @@ impl SpeakerState {
     fn reset_spurt(&mut self) {
         self.queue.clear();
         self.expected = None;
+        self.first_queued = None;
         self.primed = false;
         self.active = false;
         self.plc = 0;
@@ -548,6 +551,9 @@ fn playback_loop(
                     state.queue.insert(sequence, (opus, terminator));
                     state.active = true;
                     state.plc = 0;
+                    if state.first_queued.is_none() {
+                        state.first_queued = Some(Instant::now());
+                    }
                     if state.expected.is_none() {
                         state.expected = state.queue.keys().next().copied();
                     }
@@ -583,7 +589,14 @@ fn playback_loop(
 
                 if !state.primed {
                     let has_terminator = state.queue.values().any(|(_, term)| *term);
-                    if state.queue.len() < PRIME_FRAMES && !has_terminator {
+                    let waited_long_enough = state
+                        .first_queued
+                        .map(|t| t.elapsed() >= Duration::from_millis(120))
+                        .unwrap_or(false);
+                    if state.queue.len() < PRIME_FRAMES
+                        && !has_terminator
+                        && !waited_long_enough
+                    {
                         continue;
                     }
                     state.primed = true;
