@@ -8,6 +8,7 @@ use mumbleut_proto::{
     decode_tcp_frame, decode_udp, encode_tcp_frame, encode_udp_ping, encode_udp_ping_legacy,
     encode_udp_voice, encode_udp_voice_legacy, Authenticate, ControlMessage, CryptSetup, Ping,
     TextMessage, UserState, Version, MSG_PING, MSG_UDP_TUNNEL, PROTOCOL_VERSION_V1,
+    PROTOCOL_VERSION_V2,
 };
 use rustls::pki_types::ServerName;
 use rustls::StreamOwned;
@@ -42,7 +43,11 @@ pub enum Command {
     SelfMute(bool),
     SelfDeaf(bool),
     Text { channel_id: u32, message: String },
-    Voice { opus: Vec<u8>, terminator: bool },
+    Voice {
+        opus: Vec<u8>,
+        terminator: bool,
+        sequence_span: u64,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -89,6 +94,13 @@ pub enum Event {
 enum ConnectError {
     Untrusted { sha256: String, sha1: String },
     Other(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DatagramResult {
+    Valid,
+    DecryptFailed,
+    Invalid,
 }
 
 impl From<String> for ConnectError {
@@ -197,6 +209,8 @@ fn run_inner(
     let mut legacy_udp = false;
     let mut last_udp_probe: Option<Instant> = None;
     let mut last_udp_rx: Option<Instant> = None;
+    let mut udp_decrypt_failures = 0u8;
+    let mut last_resync_request: Option<Instant> = None;
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let connection_started = Instant::now();
@@ -254,6 +268,8 @@ fn run_inner(
                             }
                             last_udp_probe = None;
                             last_udp_rx = None;
+                            udp_decrypt_failures = 0;
+                            last_resync_request = None;
                         } else {
                             let message = "invalid full CryptSetup from server".to_string();
                             eprintln!("[mumble] {message}");
@@ -263,7 +279,11 @@ fn run_inner(
                         match crypt.as_mut() {
                             Some(state) if state.set_server_nonce(&setup.server_nonce) => {
                                 eprintln!("[mumble] UDP decrypt nonce resynchronized");
-                                last_udp_rx = None;
+                                // Give the new nonce a fresh receive window. Clearing
+                                // this to None would make the timeout path fire on
+                                // the very next loop while udp_ok is still true.
+                                last_udp_rx = Some(Instant::now());
+                                udp_decrypt_failures = 0;
                             }
                             _ => {
                                 let message = "invalid server nonce in CryptSetup".to_string();
@@ -339,11 +359,11 @@ fn run_inner(
                     });
                 }
                 ControlMessage::Version(version) => {
-                    legacy_udp =
-                        version.version_v1 != 0 && version.version_v1 < PROTOCOL_VERSION_V1;
+                    legacy_udp = !supports_protobuf_udp(&version);
                     eprintln!(
-                        "[mumble] server version v1=0x{:08x}; UDP format={}",
+                        "[mumble] server version v1=0x{:08x} v2=0x{:016x}; UDP format={}",
                         version.version_v1,
+                        version.version_v2,
                         if legacy_udp { "legacy" } else { "protobuf" }
                     );
                 }
@@ -376,13 +396,36 @@ fn run_inner(
         for _ in 0..64 {
             match udp.recv(&mut udp_buf) {
                 Ok(n) if n > 0 => {
-                    if handle_voice_datagram(&udp_buf[..n], false, &mut crypt, events) {
-                        last_udp_rx = Some(Instant::now());
-                        if !udp_ok {
-                            eprintln!("[mumble] udp path up ({n} bytes)");
-                            udp_ok = true;
-                            let _ = events.send(Event::UdpReady(true));
+                    match handle_voice_datagram(&udp_buf[..n], false, &mut crypt, events) {
+                        DatagramResult::Valid => {
+                            udp_decrypt_failures = 0;
+                            last_udp_rx = Some(Instant::now());
+                            if !udp_ok {
+                                eprintln!("[mumble] udp path up ({n} bytes)");
+                                udp_ok = true;
+                                let _ = events.send(Event::UdpReady(true));
+                            }
                         }
+                        DatagramResult::DecryptFailed => {
+                            udp_decrypt_failures = udp_decrypt_failures.saturating_add(1);
+                            let resync_allowed = last_resync_request
+                                .map(|t| t.elapsed() >= Duration::from_secs(5))
+                                .unwrap_or(true);
+                            if udp_decrypt_failures >= 5 && resync_allowed {
+                                eprintln!(
+                                    "[mumble] {} consecutive UDP decrypt failures; requesting nonce resync",
+                                    udp_decrypt_failures
+                                );
+                                write_msg(
+                                    &mut stream,
+                                    mumbleut_proto::MSG_CRYPT_SETUP,
+                                    &CryptSetup::default().encode(),
+                                )?;
+                                last_resync_request = Some(Instant::now());
+                                udp_decrypt_failures = 0;
+                            }
+                        }
+                        DatagramResult::Invalid => {}
                     }
                 }
                 _ => break,
@@ -496,7 +539,11 @@ fn run_inner(
                         &msg.encode(),
                     )?;
                 }
-                Command::Voice { opus, terminator } => {
+                Command::Voice {
+                    opus,
+                    terminator,
+                    sequence_span,
+                } => {
                     if self_mute || self_deaf {
                         continue;
                     }
@@ -505,7 +552,7 @@ fn run_inner(
                     } else {
                         encode_udp_voice(0, voice_seq, &opus, terminator)
                     };
-                    voice_seq = voice_seq.wrapping_add(1);
+                    voice_seq = voice_seq.wrapping_add(sequence_span.max(1));
                     let outn = VOICE_OUT_COUNT.fetch_add(1, Ordering::Relaxed) + 1;
                     if outn <= 3 || outn % 100 == 0 {
                         eprintln!(
@@ -533,6 +580,14 @@ fn run_inner(
     }
 }
 
+fn supports_protobuf_udp(version: &Version) -> bool {
+    if version.version_v2 != 0 {
+        version.version_v2 >= PROTOCOL_VERSION_V2
+    } else {
+        version.version_v1 >= PROTOCOL_VERSION_V1
+    }
+}
+
 fn tls_server_name(host: &str) -> Result<ServerName<'static>, String> {
     ServerName::try_from(host.to_string())
         .map_err(|_| format!("invalid TLS host name: {host}"))
@@ -552,16 +607,16 @@ fn handle_voice_datagram(
     tunneled: bool,
     crypt: &mut Option<CryptState>,
     events: &Sender<Event>,
-) -> bool {
+) -> DatagramResult {
     let plain = if tunneled {
         datagram.to_vec()
     } else if let Some(state) = crypt.as_mut() {
         match state.decrypt(datagram) {
             Some(buf) => buf,
-            None => return false,
+            None => return DatagramResult::DecryptFailed,
         }
     } else {
-        return false;
+        return DatagramResult::Invalid;
     };
 
     match decode_udp(&plain, true) {
@@ -588,9 +643,9 @@ fn handle_voice_datagram(
                 opus,
                 terminator,
             });
-            true
+            DatagramResult::Valid
         }
-        mumbleut_proto::UdpPacket::Ping { .. } => true,
+        mumbleut_proto::UdpPacket::Ping { .. } => DatagramResult::Valid,
         mumbleut_proto::UdpPacket::Unknown(raw) => {
             if !raw.is_empty() {
                 eprintln!(
@@ -599,7 +654,7 @@ fn handle_voice_datagram(
                     raw.len()
                 );
             }
-            false
+            DatagramResult::Invalid
         }
     }
 }
@@ -610,6 +665,24 @@ mod tests {
     use mumbleut_proto::{encode_udp_voice, MSG_VERSION};
     use std::sync::mpsc;
     use std::time::Duration;
+
+    #[test]
+    fn udp_format_uses_v2_when_present_and_v1_as_fallback() {
+        let mut v = Version::client();
+        assert!(supports_protobuf_udp(&v));
+
+        v.version_v2 = 0;
+        v.version_v1 = PROTOCOL_VERSION_V1 - 1;
+        assert!(!supports_protobuf_udp(&v));
+
+        v.version_v1 = 0;
+        v.version_v2 = PROTOCOL_VERSION_V2;
+        assert!(supports_protobuf_udp(&v));
+
+        v.version_v1 = PROTOCOL_VERSION_V1;
+        v.version_v2 = PROTOCOL_VERSION_V2 - (1u64 << 32);
+        assert!(!supports_protobuf_udp(&v));
+    }
 
     #[test]
     fn tcp_version_frame_is_six_byte_header() {
@@ -803,6 +876,7 @@ mod tests {
             let _ = b_cmd.send(Command::Voice {
                 opus: payload.clone(),
                 terminator: i == 2,
+                sequence_span: 2,
             });
             std::thread::sleep(Duration::from_millis(60));
         }
@@ -879,6 +953,7 @@ mod tests {
                 let _ = cmd.send(Command::Voice {
                     opus,
                     terminator: false,
+                    sequence_span: 2,
                 });
             }
             sent += 1;
@@ -886,6 +961,7 @@ mod tests {
         let _ = cmd.send(Command::Voice {
             opus: Vec::new(),
             terminator: true,
+            sequence_span: 1,
         });
         let _ = cmd.send(Command::Shutdown);
         let _ = th.join();
@@ -896,7 +972,10 @@ mod tests {
         let packet = encode_udp_voice(0, 42, &[1, 2, 3], false);
         let (tx, rx) = mpsc::channel();
         let mut crypt = None;
-        assert!(handle_voice_datagram(&packet, true, &mut crypt, &tx));
+        assert_eq!(
+            handle_voice_datagram(&packet, true, &mut crypt, &tx),
+            DatagramResult::Valid
+        );
         match rx.recv_timeout(Duration::from_millis(100)).unwrap() {
             Event::Talking {
                 sequence,
