@@ -69,7 +69,10 @@ impl ServerCertVerifier for TofuVerifier {
         let sha256 = fingerprint_sha256(end_entity.as_ref());
         let sha1 = fingerprint_sha1(end_entity.as_ref());
         let trusted = self.trusted.lock().unwrap();
-        if trusted.iter().any(|item| item == &sha256 || item == &sha1) {
+        if trusted
+            .iter()
+            .any(|item| item.len() == 64 && item == &sha256)
+        {
             return Ok(ServerCertVerified::assertion());
         }
         drop(trusted);
