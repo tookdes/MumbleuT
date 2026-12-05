@@ -639,15 +639,11 @@ fn playback_loop(
         } else {
             for state in speakers.values_mut() {
                 if !state.primed && !state.queue.is_empty() {
-                    let has_terminator = state.queue.values().any(|(_, term)| *term);
                     let waited_long_enough = state
                         .first_queued
                         .map(|t| t.elapsed() >= Duration::from_millis(120))
                         .unwrap_or(false);
-                    if state.queue.len() >= PRIME_PACKETS
-                        || has_terminator
-                        || waited_long_enough
-                    {
+                    if state.queue.len() >= PRIME_PACKETS || waited_long_enough {
                         state.primed = true;
                         state.expected = state.queue.keys().next().copied();
                     }
