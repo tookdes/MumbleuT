@@ -251,10 +251,13 @@ impl Api {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                bookmark.port = value
-                    .get("port")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(64738) as u16;
+                bookmark.port = match value.get("port") {
+                    None => 64738,
+                    Some(v) => match v.as_u64() {
+                        Some(port @ 1..=65535) => port as u16,
+                        _ => return http_error(400, "port must be an integer in 1..=65535"),
+                    },
+                };
                 bookmark.username = value
                     .get("username")
                     .and_then(|v| v.as_str())
@@ -321,15 +324,25 @@ impl Api {
                 ok(json!({ "ok": true }))
             }
             ("POST", ["self", "mute"]) => {
-                let value: serde_json::Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let mute = value.get("value").and_then(|v| v.as_bool()).unwrap_or(true);
+                let value: serde_json::Value = match serde_json::from_str(body) {
+                    Ok(v) => v,
+                    Err(e) => return http_error(400, &format!("invalid JSON: {e}")),
+                };
+                let Some(mute) = value.get("value").and_then(|v| v.as_bool()) else {
+                    return http_error(400, "value must be a boolean");
+                };
                 self.app.set_self_mute(mute);
                 self.hub.bump();
                 ok(json!({ "ok": true }))
             }
             ("POST", ["self", "deafen"]) => {
-                let value: serde_json::Value = serde_json::from_str(body).unwrap_or(json!({}));
-                let deaf = value.get("value").and_then(|v| v.as_bool()).unwrap_or(true);
+                let value: serde_json::Value = match serde_json::from_str(body) {
+                    Ok(v) => v,
+                    Err(e) => return http_error(400, &format!("invalid JSON: {e}")),
+                };
+                let Some(deaf) = value.get("value").and_then(|v| v.as_bool()) else {
+                    return http_error(400, "value must be a boolean");
+                };
                 self.app.set_self_deaf(deaf);
                 self.hub.bump();
                 ok(json!({ "ok": true }))
