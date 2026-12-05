@@ -19,6 +19,7 @@ pub struct CryptState {
     pub good: u32,
     pub late: u32,
     pub lost: u32,
+    pub resync: u32,
 }
 
 impl CryptState {
@@ -31,6 +32,7 @@ impl CryptState {
             good: 0,
             late: 0,
             lost: 0,
+            resync: 0,
         }
     }
 
@@ -47,6 +49,27 @@ impl CryptState {
         eiv.copy_from_slice(client_nonce);
         div.copy_from_slice(server_nonce);
         Some(Self::new(k, eiv, div))
+    }
+
+    /// Current client nonce used for encrypting UDP packets.
+    ///
+    /// Murmur requests this value with an empty CryptSetup message when the
+    /// server needs to resynchronize its decrypt state.
+    pub fn client_nonce(&self) -> [u8; BLOCK] {
+        self.encrypt_iv
+    }
+
+    /// Replace the server nonce used to decrypt UDP packets.
+    ///
+    /// This mirrors Mumble's CryptStateOCB2::setDecryptIV path used when the
+    /// server sends a nonce-only CryptSetup response.
+    pub fn set_server_nonce(&mut self, server_nonce: &[u8]) -> bool {
+        if server_nonce.len() != BLOCK {
+            return false;
+        }
+        self.decrypt_iv.copy_from_slice(server_nonce);
+        self.resync = self.resync.saturating_add(1);
+        true
     }
 
     pub fn encrypt(&mut self, plain: &[u8]) -> Option<Vec<u8>> {
@@ -392,5 +415,18 @@ mod tests {
     fn setup_rejects_wrong_lengths() {
         assert!(CryptState::from_setup(&[1; 15], &[2; 16], &[3; 16]).is_none());
         assert!(CryptState::from_setup(&[1; 16], &[2; 15], &[3; 16]).is_none());
+    }
+
+    #[test]
+    fn nonce_resync_exposes_client_nonce_and_updates_server_nonce() {
+        let key = [0x11u8; 16];
+        let client = [0x22u8; 16];
+        let server = [0x33u8; 16];
+        let mut state = CryptState::from_setup(&key, &client, &server).unwrap();
+        assert_eq!(state.client_nonce(), client);
+        assert!(state.set_server_nonce(&[0x44u8; 16]));
+        assert_eq!(state.resync, 1);
+        assert!(!state.set_server_nonce(&[0x55u8; 15]));
+        assert_eq!(state.resync, 1);
     }
 }
