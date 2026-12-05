@@ -276,20 +276,21 @@ fn run_inner(
                             let _ = events.send(Event::Error { message });
                         }
                     } else if !setup.server_nonce.is_empty() {
-                        match crypt.as_mut() {
-                            Some(state) if state.set_server_nonce(&setup.server_nonce) => {
-                                eprintln!("[mumble] UDP decrypt nonce resynchronized");
-                                // Give the new nonce a fresh receive window. Clearing
-                                // this to None would make the timeout path fire on
-                                // the very next loop while udp_ok is still true.
-                                last_udp_rx = Some(Instant::now());
-                                udp_decrypt_failures = 0;
-                            }
-                            _ => {
-                                let message = "invalid server nonce in CryptSetup".to_string();
-                                eprintln!("[mumble] {message}");
-                                let _ = events.send(Event::Error { message });
-                            }
+                        let resynced = match crypt.as_mut() {
+                            Some(state) => state.set_server_nonce(&setup.server_nonce),
+                            None => false,
+                        };
+                        if resynced {
+                            eprintln!("[mumble] UDP decrypt nonce resynchronized");
+                            // Give the new nonce a fresh receive window. Clearing
+                            // this to None would make the timeout path fire on
+                            // the very next loop while udp_ok is still true.
+                            last_udp_rx = Some(Instant::now());
+                            udp_decrypt_failures = 0;
+                        } else {
+                            let message = "invalid server nonce in CryptSetup".to_string();
+                            eprintln!("[mumble] {message}");
+                            let _ = events.send(Event::Error { message });
                         }
                     } else if setup.client_nonce.is_empty() {
                         // Empty CryptSetup means the server wants our current

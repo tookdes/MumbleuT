@@ -1,7 +1,7 @@
 {
     "name": "com.tooktang.mumbleut",
     "title": "Mumble",
-    "version": "0.1.8",
+    "version": "0.1.9",
     "description": "Mumble voice client for Ubuntu Touch: Murmur / mumble-server, Opus, PTT.",
     "maintainer": "MumbleuT maintainers <maintainers@example.invalid>",
     "framework": "ubuntu-sdk-16.04",

@@ -11,8 +11,8 @@ mod udp;
 pub use pb::{decode_fields, encode_bool, encode_bytes, encode_string, encode_varint_field, Field};
 pub use tcp::{decode_tcp_frame, encode_tcp_frame, TcpMessage, TCP_HEADER_LEN};
 pub use udp::{
-    decode_udp, encode_udp_ping, encode_udp_voice, encode_udp_voice_legacy, encode_udp_voice_proto,
-    UdpPacket, UDP_TYPE_OPUS, UDP_TYPE_PING,
+    decode_udp, encode_udp_ping, encode_udp_ping_legacy, encode_udp_voice, encode_udp_voice_legacy,
+    encode_udp_voice_proto, UdpPacket, UDP_TYPE_OPUS, UDP_TYPE_PING,
 };
 
 pub const PROTOCOL_VERSION_V1: u32 = (1 << 16) | (5 << 8);
