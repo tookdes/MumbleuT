@@ -804,6 +804,8 @@ fn load_or_create_client_cert(dir: &Path) -> (String, String) {
     let key_path = dir.join("client.key");
     if let (Ok(cert), Ok(key)) = (std::fs::read_to_string(&cert_path), std::fs::read_to_string(&key_path))
     {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&key_path, std::fs::Permissions::from_mode(0o600));
         return (cert, key);
     }
     let key_pair = rcgen::KeyPair::generate().expect("generate client key");
