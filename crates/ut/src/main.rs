@@ -97,18 +97,23 @@ fn main() {
     set_parent_death_signal();
     std::env::set_var("PULSE_PROP_media.role", "phone");
     std::env::set_var("PULSE_PROP_application.name", "MumbleuT");
+    std::env::set_var("PULSE_PROP_media.name", "Voice");
     let args = parse_args();
 
     if !args.no_ui && args.smoke_test.is_none() {
         let token = api_token();
-        let port = args
-            .port
-            .or_else(|| {
-                std::env::var(DEFAULT_PORT_ENV)
-                    .ok()
-                    .and_then(|v| v.parse().ok())
-            })
-            .unwrap_or(48400);
+        let port = match args.port.or_else(|| {
+            std::env::var(DEFAULT_PORT_ENV)
+                .ok()
+                .and_then(|v| v.parse().ok())
+        }) {
+            Some(port) => port,
+            None => find_available_api_port().unwrap_or(0),
+        };
+        if port == 0 {
+            eprintln!("[mumbleut] no local API port available");
+            std::process::exit(1);
+        }
         if let Err(e) = spawn_backend_child(&args, port, &token) {
             eprintln!("[mumbleut] failed to start backend: {e}");
             std::process::exit(1);
@@ -180,6 +185,18 @@ fn set_parent_death_signal() {
     unsafe {
         libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM, 0, 0, 0);
     }
+}
+
+fn find_available_api_port() -> Option<u16> {
+    for port in 48400..=48415 {
+        if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+            drop(listener);
+            return Some(port);
+        }
+    }
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .ok()
+        .and_then(|listener| listener.local_addr().ok().map(|addr| addr.port()))
 }
 
 fn wait_for_port(port: u16, timeout: Duration) -> bool {
