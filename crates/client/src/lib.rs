@@ -977,6 +977,41 @@ mod tests {
     }
 
     #[test]
+    fn updating_bookmark_preserves_trusted_fingerprint() {
+        let (app, dir) = tmp_app();
+        let mut bookmark = ServerBookmark::new();
+        bookmark.name = "Home".into();
+        bookmark.host = "voice.example".into();
+        bookmark.fingerprint = "a".repeat(64);
+        let saved = app.upsert_bookmark(bookmark);
+
+        let mut edited = saved.clone();
+        edited.name = "Renamed".into();
+        edited.fingerprint.clear();
+        let edited = app.upsert_bookmark(edited);
+        assert_eq!(edited.fingerprint, "a".repeat(64));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn stale_connection_event_cannot_disconnect_current_generation() {
+        let (app, dir) = tmp_app();
+        {
+            let mut inner = app.inner.lock().unwrap();
+            inner.generation = 7;
+            inner.status = ConnStatus::Connected;
+        }
+        app.handle_event_generation(
+            6,
+            Event::Disconnected {
+                reason: "old connection".into(),
+            },
+        );
+        assert_eq!(app.snapshot()["status"], "connected");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
     fn untrusted_cert_survives_followup_disconnect() {
         let (app, dir) = tmp_app();
         app.handle_event(Event::UntrustedCertificate {
