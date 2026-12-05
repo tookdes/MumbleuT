@@ -210,7 +210,7 @@ impl App {
             }
         }
         for frame in self.audio.take_captured() {
-            self.send_voice(frame.opus, frame.terminator);
+            self.send_voice(frame.opus, frame.terminator, frame.sequence_span);
         }
         self.expire_talking();
     }
@@ -354,10 +354,14 @@ impl App {
         inner.talking.retain(|_, ts| now.saturating_sub(*ts) < 2);
     }
 
-    fn send_voice(&self, opus: Vec<u8>, terminator: bool) {
+    fn send_voice(&self, opus: Vec<u8>, terminator: bool, sequence_span: u64) {
         let inner = self.inner.lock().unwrap();
         if let Some(live) = &inner.live {
-            let _ = live.commands.send(Command::Voice { opus, terminator });
+            let _ = live.commands.send(Command::Voice {
+                opus,
+                terminator,
+                sequence_span,
+            });
         }
     }
 
