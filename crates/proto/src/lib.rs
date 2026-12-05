@@ -246,7 +246,9 @@ impl ChannelState {
             encode_bool(8, true, &mut out);
         }
         if self.position != 0 {
-            encode_varint_field(9, zigzag_i32(self.position), &mut out);
+            // Mumble.proto declares position as int32 (not sint32), so negative
+            // values use protobuf's sign-extended varint representation.
+            encode_varint_field(9, self.position as i64 as u64, &mut out);
         }
         out
     }
@@ -260,7 +262,7 @@ impl ChannelState {
                 3 => msg.name = Some(field.string()),
                 5 => msg.description = Some(field.string()),
                 8 => msg.temporary = field.varint() != 0,
-                9 => msg.position = unzigzag_i32(field.varint()),
+                9 => msg.position = field.varint() as u32 as i32,
                 _ => {}
             }
         }
@@ -594,14 +596,6 @@ impl ControlMessage {
     }
 }
 
-fn zigzag_i32(value: i32) -> u64 {
-    ((value << 1) ^ (value >> 31)) as u32 as u64
-}
-
-fn unzigzag_i32(value: u64) -> i32 {
-    let value = value as u32;
-    ((value >> 1) as i32) ^ -((value & 1) as i32)
-}
 
 #[cfg(test)]
 mod tests {
@@ -634,7 +628,7 @@ mod tests {
             name: Some("Root".into()),
             description: Some("lobby".into()),
             temporary: false,
-            position: 2,
+            position: -2,
         };
         assert_eq!(channel, ChannelState::decode(&channel.encode()));
 
