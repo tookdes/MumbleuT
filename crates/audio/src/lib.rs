@@ -8,13 +8,13 @@
 mod pulse_ctl;
 
 use libc::{c_int, c_void};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const SAMPLE_RATE: i32 = 48000;
 const OPUS_CHANNELS: i32 = 1;
@@ -34,6 +34,38 @@ struct PaSampleSpec {
     rate: u32,
     channels: u8,
     _pad: [u8; 3],
+}
+
+#[repr(C)]
+struct PaBufferAttr {
+    maxlength: u32,
+    tlength: u32,
+    prebuf: u32,
+    minreq: u32,
+    fragsize: u32,
+}
+
+const PA_ATTR_UNSET: u32 = u32::MAX;
+const FRAME_BYTES_STEREO: u32 = (FRAME_SAMPLES as u32) * (PULSE_CHANNELS as u32) * 2;
+
+fn playback_attr() -> PaBufferAttr {
+    PaBufferAttr {
+        maxlength: PA_ATTR_UNSET,
+        tlength: FRAME_BYTES_STEREO * 4, // ~80 ms
+        prebuf: FRAME_BYTES_STEREO,
+        minreq: FRAME_BYTES_STEREO,
+        fragsize: PA_ATTR_UNSET,
+    }
+}
+
+fn capture_attr() -> PaBufferAttr {
+    PaBufferAttr {
+        maxlength: PA_ATTR_UNSET,
+        tlength: PA_ATTR_UNSET,
+        prebuf: PA_ATTR_UNSET,
+        minreq: PA_ATTR_UNSET,
+        fragsize: FRAME_BYTES_STEREO, // request one 20 ms capture fragment
+    }
 }
 
 fn playback_spec() -> PaSampleSpec {
@@ -100,11 +132,61 @@ pub struct EncodedFrame {
     pub terminator: bool,
 }
 
+#[derive(Debug)]
+enum PlayEvent {
+    Voice {
+        session: u32,
+        sequence: u64,
+        opus: Vec<u8>,
+        terminator: bool,
+    },
+    Remove(u32),
+}
+
+struct SpeakerState {
+    decoder: *mut c_void,
+    queue: BTreeMap<u64, (Vec<u8>, bool)>,
+    expected: Option<u64>,
+    primed: bool,
+    active: bool,
+    plc: u32,
+}
+
+impl SpeakerState {
+    fn new() -> Self {
+        Self {
+            decoder: std::ptr::null_mut(),
+            queue: BTreeMap::new(),
+            expected: None,
+            primed: false,
+            active: false,
+            plc: 0,
+        }
+    }
+
+    fn reset_spurt(&mut self) {
+        self.queue.clear();
+        self.expected = None;
+        self.primed = false;
+        self.active = false;
+        self.plc = 0;
+    }
+}
+
+impl Drop for SpeakerState {
+    fn drop(&mut self) {
+        if !self.decoder.is_null() {
+            unsafe { opus_decoder_destroy(self.decoder) };
+            self.decoder = std::ptr::null_mut();
+        }
+    }
+}
+
 pub struct AudioEngine {
     capture_tx: Sender<EncodedFrame>,
     capture_rx: Arc<Mutex<Receiver<EncodedFrame>>>,
-    play_tx: Mutex<Sender<(u32, Vec<u8>, bool)>>,
-    play_rx: Mutex<Option<Receiver<(u32, Vec<u8>, bool)>>>,
+    play_tx: Mutex<Sender<PlayEvent>>,
+    play_rx: Mutex<Option<Receiver<PlayEvent>>>,
     running: Arc<AtomicBool>,
     ptt: Arc<AtomicBool>,
     vad: Arc<AtomicBool>,
@@ -168,8 +250,23 @@ impl AudioEngine {
         self.deafened.store(on, Ordering::SeqCst);
     }
 
-    pub fn push_remote(&self, session: u32, opus: Vec<u8>, terminator: bool) {
-        let _ = self.play_tx.lock().unwrap().send((session, opus, terminator));
+    pub fn push_remote(
+        &self,
+        session: u32,
+        sequence: u64,
+        opus: Vec<u8>,
+        terminator: bool,
+    ) {
+        let _ = self.play_tx.lock().unwrap().send(PlayEvent::Voice {
+            session,
+            sequence,
+            opus,
+            terminator,
+        });
+    }
+
+    pub fn remove_remote(&self, session: u32) {
+        let _ = self.play_tx.lock().unwrap().send(PlayEvent::Remove(session));
     }
 
     pub fn take_captured(&self) -> Vec<EncodedFrame> {
@@ -185,11 +282,6 @@ impl AudioEngine {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
-        // Ubuntu Touch stream-restore mutes `multimedia` sink-inputs.
-        // Phone/VoIP role stays unmuted (same as cellular calls).
-        std::env::set_var("PULSE_PROP_media.role", "phone");
-        std::env::set_var("PULSE_PROP_application.name", "MumbleuT");
-        std::env::set_var("PULSE_PROP_media.name", "Voice");
         self.capture_ok.store(false, Ordering::SeqCst);
         self.playback_ok.store(false, Ordering::SeqCst);
         *self.last_error.lock().unwrap() = String::new();
@@ -260,6 +352,7 @@ fn capture_loop(
     last_error: Arc<Mutex<String>>,
 ) {
     let spec = playback_spec();
+    let attr = capture_attr();
     let name = CString::new("MumbleuT").unwrap();
     let stream = CString::new("capture").unwrap();
     let mut error = 0;
@@ -272,7 +365,7 @@ fn capture_loop(
             stream.as_ptr(),
             &spec,
             std::ptr::null(),
-            std::ptr::null(),
+            &attr as *const PaBufferAttr as *const c_void,
             &mut error,
         )
     };
@@ -304,6 +397,7 @@ fn capture_loop(
     let mut pcm = vec![0i16; FRAME_SAMPLES];
     let mut encoded = vec![0u8; 400];
     let mut was_talking = false;
+    let mut vad_hangover = 0u8;
     while running.load(Ordering::SeqCst) {
         let mut err = 0;
         let rc = unsafe {
@@ -315,8 +409,11 @@ fn capture_loop(
             )
         };
         if rc < 0 {
-            thread::sleep(Duration::from_millis(20));
-            continue;
+            let msg = format!("capture read failed: {}", pa_error(err));
+            eprintln!("[audio] {msg}");
+            *last_error.lock().unwrap() = msg;
+            capture_ok.store(false, Ordering::SeqCst);
+            break;
         }
         if muted.load(Ordering::SeqCst) {
             if was_talking {
@@ -334,8 +431,16 @@ fn capture_loop(
             pcm[i] = ((left + right) / 2) as i16;
         }
         let energy = pcm_energy(&pcm);
-        let talking = ptt.load(Ordering::SeqCst)
-            || (vad.load(Ordering::SeqCst) && energy > 800);
+        if vad.load(Ordering::SeqCst) {
+            if energy > 800 {
+                vad_hangover = 15; // 300 ms prevents word-internal VAD chopping.
+            } else {
+                vad_hangover = vad_hangover.saturating_sub(1);
+            }
+        } else {
+            vad_hangover = 0;
+        }
+        let talking = ptt.load(Ordering::SeqCst) || vad_hangover > 0;
         if talking {
             let n = unsafe {
                 opus_encode(
@@ -373,11 +478,12 @@ fn capture_loop(
 fn playback_loop(
     running: Arc<AtomicBool>,
     deafened: Arc<AtomicBool>,
-    rx: Receiver<(u32, Vec<u8>, bool)>,
+    rx: Receiver<PlayEvent>,
     playback_ok: Arc<AtomicBool>,
     last_error: Arc<Mutex<String>>,
 ) {
     let spec = playback_spec();
+    let attr = playback_attr();
     let name = CString::new("MumbleuT").unwrap();
     let stream = CString::new(PLAYBACK_STREAM).unwrap();
     let mut error = 0;
@@ -390,7 +496,7 @@ fn playback_loop(
             stream.as_ptr(),
             &spec,
             std::ptr::null(),
-            std::ptr::null(),
+            &attr as *const PaBufferAttr as *const c_void,
             &mut error,
         )
     };
@@ -407,43 +513,53 @@ fn playback_loop(
     playback_ok.store(true, Ordering::SeqCst);
     pulse_ctl::spawn_unmute_watcher(PLAYBACK_STREAM.to_string(), Arc::clone(&running));
 
-    // Jitter buffer: one queue per speaker. We always emit a 20 ms frame on a
-    // fixed clock (silence when idle) so the sink never underruns; bursts are
-    // absorbed by the queue instead of being written back-to-back.
-    const FRAME_US: u64 = 20_000;
-    const MAX_QUEUE: usize = 25; // ~500 ms cap bounds latency
-    const PRIME_FRAMES: usize = 6; // ~120 ms prebuffer absorbs jitter
-    const PLC_MAX: u32 = 50; // conceal up to ~1 s of loss
-    let mut decoders: HashMap<u32, *mut c_void> = HashMap::new();
-    let mut queues: HashMap<u32, VecDeque<Vec<u8>>> = HashMap::new();
-    let mut primed: HashMap<u32, bool> = HashMap::new();
-    let mut active: HashMap<u32, bool> = HashMap::new();
-    let mut plc: HashMap<u32, u32> = HashMap::new();
-    let mut clock = Instant::now();
+    // Sequence-aware jitter buffer. Mumble's frame_number is the playback
+    // timeline; using it lets us reorder UDP, identify exact loss slots and
+    // apply PLC at the correct point instead of only after a FIFO runs dry.
+    const MAX_QUEUE: usize = 25; // ~500 ms hard cap
+    const PRIME_FRAMES: usize = 6; // ~120 ms target playout delay
+    const PLC_MAX: u32 = 5; // stop concealing after ~100 ms continuous loss
+    let mut speakers: HashMap<u32, SpeakerState> = HashMap::new();
     let mut out = vec![0i16; FRAME_SAMPLES * 2];
     let mut pcm = vec![0i16; FRAME_SAMPLES];
     let mut mix = vec![0i32; FRAME_SAMPLES];
 
     'main: while running.load(Ordering::SeqCst) {
-        // Pull everything the network side has queued up for us.
         loop {
             match rx.try_recv() {
-                Ok((session, opus, term)) => {
-                    if opus.is_empty() {
-                        if term {
-                            active.insert(session, false);
+                Ok(PlayEvent::Remove(session)) => {
+                    speakers.remove(&session);
+                }
+                Ok(PlayEvent::Voice {
+                    session,
+                    sequence,
+                    opus,
+                    terminator,
+                }) => {
+                    let state = speakers.entry(session).or_insert_with(SpeakerState::new);
+                    if state
+                        .expected
+                        .map(|expected| sequence < expected)
+                        .unwrap_or(false)
+                    {
+                        continue; // late/replayed audio frame
+                    }
+                    state.queue.insert(sequence, (opus, terminator));
+                    state.active = true;
+                    state.plc = 0;
+                    if state.expected.is_none() {
+                        state.expected = state.queue.keys().next().copied();
+                    }
+                    while state.queue.len() > MAX_QUEUE {
+                        if let Some(oldest) = state.queue.keys().next().copied() {
+                            state.queue.remove(&oldest);
+                            if state.expected == Some(oldest) {
+                                state.expected = state.queue.keys().next().copied();
+                            }
+                        } else {
+                            break;
                         }
-                        continue;
                     }
-                    let q = queues.entry(session).or_default();
-                    q.push_back(opus);
-                    while q.len() > MAX_QUEUE {
-                        q.pop_front();
-                    }
-                    plc.insert(session, 0);
-                    // A terminator may also carry the last data frame; let it
-                    // play, then stop concealing once the queue drains.
-                    active.insert(session, !term);
                 }
                 Err(mpsc::TryRecvError::Empty) => break,
                 Err(mpsc::TryRecvError::Disconnected) => break 'main,
@@ -453,39 +569,82 @@ fn playback_loop(
         for v in mix.iter_mut() {
             *v = 0;
         }
+
         if deafened.load(Ordering::SeqCst) {
-            queues.clear();
-            primed.clear();
-            active.clear();
-            plc.clear();
-        } else {
-            let mut sessions: Vec<u32> = queues.keys().copied().collect();
-            for k in active.keys() {
-                if !sessions.contains(k) {
-                    sessions.push(*k);
-                }
+            for state in speakers.values_mut() {
+                state.reset_spurt();
             }
-            for session in sessions {
-                let queued = queues.get(&session).map(|q| q.len()).unwrap_or(0);
-                if queued == 0 {
-                    // Packet lost while the speaker is still active: conceal.
-                    if *active.get(&session).unwrap_or(&false) {
-                        let c = plc.entry(session).or_insert(0);
-                        *c += 1;
-                        if *c > PLC_MAX {
-                            active.insert(session, false);
-                            continue;
-                        }
-                        let decoder = *decoders.entry(session).or_insert_with(|| {
+        } else {
+            for state in speakers.values_mut() {
+                if !state.active || state.queue.is_empty() && state.expected.is_none() {
+                    continue;
+                }
+
+                if !state.primed {
+                    let has_terminator = state.queue.values().any(|(_, term)| *term);
+                    if state.queue.len() < PRIME_FRAMES && !has_terminator {
+                        continue;
+                    }
+                    state.primed = true;
+                    if state.expected.is_none() {
+                        state.expected = state.queue.keys().next().copied();
+                    }
+                }
+
+                let Some(expected) = state.expected else {
+                    continue;
+                };
+
+                if let Some((opus, terminator)) = state.queue.remove(&expected) {
+                    state.expected = Some(expected.wrapping_add(1));
+                    state.plc = 0;
+
+                    if !opus.is_empty() {
+                        if state.decoder.is_null() {
                             let mut err = 0;
-                            unsafe { opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err) }
-                        });
-                        if decoder.is_null() {
-                            continue;
+                            state.decoder =
+                                unsafe { opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err) };
                         }
+                        if !state.decoder.is_null() {
+                            let n = unsafe {
+                                opus_decode(
+                                    state.decoder,
+                                    opus.as_ptr(),
+                                    opus.len() as c_int,
+                                    pcm.as_mut_ptr(),
+                                    FRAME_SAMPLES as c_int,
+                                    0,
+                                )
+                            };
+                            if n > 0 {
+                                for i in 0..(n as usize).min(FRAME_SAMPLES) {
+                                    mix[i] += i32::from(pcm[i]);
+                                }
+                            }
+                        }
+                    }
+
+                    if terminator {
+                        state.reset_spurt();
+                    }
+                } else if state.queue.keys().next().copied().map(|seq| seq > expected).unwrap_or(false) {
+                    // We have a later frame, so the expected slot is genuinely
+                    // missing. Conceal exactly this one frame and advance.
+                    state.expected = Some(expected.wrapping_add(1));
+                    state.plc += 1;
+                    if state.plc > PLC_MAX {
+                        state.reset_spurt();
+                        continue;
+                    }
+                    if state.decoder.is_null() {
+                        let mut err = 0;
+                        state.decoder =
+                            unsafe { opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err) };
+                    }
+                    if !state.decoder.is_null() {
                         let n = unsafe {
                             opus_decode(
-                                decoder,
+                                state.decoder,
                                 std::ptr::null(),
                                 0,
                                 pcm.as_mut_ptr(),
@@ -499,37 +658,6 @@ fn playback_loop(
                             }
                         }
                     }
-                    continue;
-                }
-                if !*primed.get(&session).unwrap_or(&false) {
-                    if queued < PRIME_FRAMES {
-                        continue;
-                    }
-                    primed.insert(session, true);
-                }
-                let opus = queues.get_mut(&session).unwrap().pop_front().unwrap();
-                plc.insert(session, 0);
-                let decoder = *decoders.entry(session).or_insert_with(|| {
-                    let mut err = 0;
-                    unsafe { opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err) }
-                });
-                if decoder.is_null() {
-                    continue;
-                }
-                let n = unsafe {
-                    opus_decode(
-                        decoder,
-                        opus.as_ptr(),
-                        opus.len() as c_int,
-                        pcm.as_mut_ptr(),
-                        FRAME_SAMPLES as c_int,
-                        0,
-                    )
-                };
-                if n > 0 {
-                    for i in 0..(n as usize).min(FRAME_SAMPLES) {
-                        mix[i] += i32::from(pcm[i]);
-                    }
                 }
             }
         }
@@ -540,24 +668,24 @@ fn playback_loop(
             out[i * 2 + 1] = v;
         }
         let mut err = 0;
-        unsafe {
-            pa_simple_write(pa, out.as_ptr() as *const c_void, out.len() * 2, &mut err);
+        let rc = unsafe {
+            pa_simple_write(
+                pa,
+                out.as_ptr() as *const c_void,
+                out.len() * 2,
+                &mut err,
+            )
+        };
+        if rc < 0 {
+            let msg = format!("playback write failed: {}", pa_error(err));
+            eprintln!("[audio] {msg}");
+            *last_error.lock().unwrap() = msg;
+            playback_ok.store(false, Ordering::SeqCst);
+            break;
         }
-
-        // Fixed 20 ms cadence keeps the sink fed evenly.
-        clock += Duration::from_micros(FRAME_US);
-        let now = Instant::now();
-        if clock > now {
-            thread::sleep(clock - now);
-        } else {
-            // Fell behind (e.g. resume): resync the clock instead of bursting.
-            clock = now;
-        }
-    }
-    for decoder in decoders.values() {
-        if !decoder.is_null() {
-            unsafe { opus_decoder_destroy(*decoder) };
-        }
+        // pa_simple_write blocks against the configured PulseAudio buffer.
+        // Do not add a second software clock; the sink/hardware clock is the
+        // sole playout clock and therefore cannot drift against Instant.
     }
     unsafe { pa_simple_free(pa) };
 }
@@ -577,6 +705,9 @@ fn pa_error(code: i32) -> String {
 /// creates a short-lived encoder; intended for diagnostics/tests, not the
 /// capture hot path.
 pub fn encode_opus_20ms(pcm: &[i16]) -> Vec<u8> {
+    if pcm.len() < FRAME_SAMPLES {
+        return Vec::new();
+    }
     let mut err = 0;
     let enc = unsafe { opus_encoder_create(SAMPLE_RATE, OPUS_CHANNELS, OPUS_APPLICATION_VOIP, &mut err) };
     if enc.is_null() {
