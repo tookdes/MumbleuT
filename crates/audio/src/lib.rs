@@ -732,7 +732,8 @@ fn playback_loop(
                                 break;
                             }
 
-                            let concealed_step = missing_step.min(remaining_plc);
+                            let desired_step = missing_step.min(remaining_plc);
+                            let concealed_step = legal_plc_step(desired_step);
                             state.expected = Some(expected.wrapping_add(missing_step));
                             state.plc_10ms =
                                 state.plc_10ms.saturating_add(concealed_step as u32);
@@ -813,13 +814,6 @@ fn playback_loop(
         // sole playout clock.
     }
     playback_ok.store(false, Ordering::SeqCst);
-            break;
-        }
-        // pa_simple_write blocks against the configured PulseAudio buffer.
-        // Do not add a second software clock; the sink/hardware clock is the
-        // sole playout clock and therefore cannot drift against Instant.
-    }
-    playback_ok.store(false, Ordering::SeqCst);
     unsafe { pa_simple_free(pa) };
 }
 
@@ -836,6 +830,16 @@ fn pa_error(code: i32) -> String {
 
 fn sequence_step_from_samples(samples: usize) -> u64 {
     ((samples / MUMBLE_SEQUENCE_SAMPLES).max(1)) as u64
+}
+
+fn legal_plc_step(desired_10ms: u64) -> u64 {
+    match desired_10ms {
+        0 => 1,
+        1 => 1,       // 10 ms
+        2 | 3 => 2,   // 20 ms
+        4 | 5 => 4,   // 40 ms
+        _ => 6,       // 60 ms, Opus's largest single PLC frame
+    }
 }
 
 /// Encode one 20 ms mono frame (960 samples @ 48 kHz) to Opus. Each call
@@ -873,6 +877,18 @@ pub fn pcm_energy(samples: &[i16]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn plc_requests_only_standard_opus_frame_lengths() {
+        assert_eq!(legal_plc_step(1), 1);
+        assert_eq!(legal_plc_step(2), 2);
+        assert_eq!(legal_plc_step(3), 2);
+        assert_eq!(legal_plc_step(4), 4);
+        assert_eq!(legal_plc_step(5), 4);
+        assert_eq!(legal_plc_step(6), 6);
+        assert_eq!(legal_plc_step(10), 6);
+        assert_eq!(legal_plc_step(12), 6);
+    }
 
     #[test]
     fn mumble_sequence_uses_10ms_units() {
