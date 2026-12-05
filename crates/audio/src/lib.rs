@@ -8,7 +8,7 @@
 mod pulse_ctl;
 
 use libc::{c_int, c_void};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::ffi::CString;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -20,6 +20,8 @@ const SAMPLE_RATE: i32 = 48000;
 const OPUS_CHANNELS: i32 = 1;
 const PULSE_CHANNELS: u8 = 2;
 const FRAME_SAMPLES: usize = 960; // 20 ms at 48 kHz
+const MUMBLE_SEQUENCE_SAMPLES: usize = (SAMPLE_RATE as usize) / 100; // 480 = 10 ms
+const MAX_OPUS_PACKET_SAMPLES: usize = (SAMPLE_RATE as usize) * 120 / 1000; // 120 ms
 const OPUS_APPLICATION_VOIP: i32 = 2048;
 const PA_STREAM_PLAYBACK: i32 = 1;
 const PA_STREAM_RECORD: i32 = 2;
@@ -130,6 +132,8 @@ extern "C" {
 pub struct EncodedFrame {
     pub opus: Vec<u8>,
     pub terminator: bool,
+    /// Mumble frame_number advances in 10 ms units.
+    pub sequence_span: u64,
 }
 
 #[derive(Debug)]
@@ -150,7 +154,10 @@ struct SpeakerState {
     first_queued: Option<Instant>,
     primed: bool,
     active: bool,
-    plc: u32,
+    plc_10ms: u32,
+    last_step: u64,
+    pending_pcm: VecDeque<i16>,
+    end_after_pcm: bool,
 }
 
 impl SpeakerState {
@@ -162,17 +169,38 @@ impl SpeakerState {
             first_queued: None,
             primed: false,
             active: false,
-            plc: 0,
+            plc_10ms: 0,
+            last_step: 2,
+            pending_pcm: VecDeque::new(),
+            end_after_pcm: false,
         }
     }
 
-    fn reset_spurt(&mut self) {
+    fn clear_all(&mut self) {
         self.queue.clear();
+        self.reset_timeline();
+    }
+
+    fn reset_timeline(&mut self) {
         self.expected = None;
         self.first_queued = None;
         self.primed = false;
         self.active = false;
-        self.plc = 0;
+        self.plc_10ms = 0;
+        self.last_step = 2;
+        self.pending_pcm.clear();
+        self.end_after_pcm = false;
+    }
+
+    fn finish_spurt_preserving_queue(&mut self) {
+        self.expected = None;
+        self.primed = false;
+        self.plc_10ms = 0;
+        self.last_step = 2;
+        self.pending_pcm.clear();
+        self.end_after_pcm = false;
+        self.active = !self.queue.is_empty();
+        self.first_queued = self.active.then(Instant::now);
     }
 }
 
@@ -423,6 +451,7 @@ fn capture_loop(
                 let _ = tx.send(EncodedFrame {
                     opus: Vec::new(),
                     terminator: true,
+                    sequence_span: 1,
                 });
                 was_talking = false;
             }
@@ -458,6 +487,7 @@ fn capture_loop(
                 let _ = tx.send(EncodedFrame {
                     opus: encoded[..n as usize].to_vec(),
                     terminator: false,
+                    sequence_span: sequence_step_from_samples(FRAME_SAMPLES),
                 });
                 if !was_talking {
                     eprintln!("[audio] capture talking energy={energy}");
@@ -465,10 +495,30 @@ fn capture_loop(
                 was_talking = true;
             }
         } else if was_talking {
-            let _ = tx.send(EncodedFrame {
-                opus: Vec::new(),
-                terminator: true,
-            });
+            // Send one final 20 ms Opus frame with the terminator attached,
+            // matching Mumble's normal "last audio frame" semantics.
+            let n = unsafe {
+                opus_encode(
+                    encoder,
+                    pcm.as_ptr(),
+                    FRAME_SAMPLES as c_int,
+                    encoded.as_mut_ptr(),
+                    encoded.len() as c_int,
+                )
+            };
+            if n > 0 {
+                let _ = tx.send(EncodedFrame {
+                    opus: encoded[..n as usize].to_vec(),
+                    terminator: true,
+                    sequence_span: sequence_step_from_samples(FRAME_SAMPLES),
+                });
+            } else {
+                let _ = tx.send(EncodedFrame {
+                    opus: Vec::new(),
+                    terminator: true,
+                    sequence_span: 1,
+                });
+            }
             was_talking = false;
         }
     }
@@ -517,15 +567,16 @@ fn playback_loop(
     playback_ok.store(true, Ordering::SeqCst);
     pulse_ctl::spawn_unmute_watcher(PLAYBACK_STREAM.to_string(), Arc::clone(&running));
 
-    // Sequence-aware jitter buffer. Mumble's frame_number is the playback
-    // timeline; using it lets us reorder UDP, identify exact loss slots and
-    // apply PLC at the correct point instead of only after a FIFO runs dry.
-    const MAX_QUEUE: usize = 25; // ~500 ms hard cap
-    const PRIME_FRAMES: usize = 6; // ~120 ms target playout delay
-    const PLC_MAX: u32 = 5; // stop concealing after ~100 ms continuous loss
+    // Sequence-aware jitter buffer. Mumble frame_number is measured in
+    // 10 ms units (480 samples at 48 kHz), while one Opus packet may contain
+    // 10/20/40/60 ms or even multiple frames up to 120 ms. Decode into a
+    // per-speaker PCM queue and feed Pulse in fixed 20 ms chunks.
+    const MAX_QUEUE: usize = 25;
+    const PRIME_PACKETS: usize = 6;
+    const PLC_MAX_10MS: u32 = 10; // conceal at most ~100 ms continuously
     let mut speakers: HashMap<u32, SpeakerState> = HashMap::new();
     let mut out = vec![0i16; FRAME_SAMPLES * 2];
-    let mut pcm = vec![0i16; FRAME_SAMPLES];
+    let mut decode_buf = vec![0i16; MAX_OPUS_PACKET_SAMPLES];
     let mut mix = vec![0i32; FRAME_SAMPLES];
 
     'main: while running.load(Ordering::SeqCst) {
@@ -541,26 +592,30 @@ fn playback_loop(
                     terminator,
                 }) => {
                     let state = speakers.entry(session).or_insert_with(SpeakerState::new);
-                    if state
-                        .expected
-                        .map(|expected| sequence < expected)
-                        .unwrap_or(false)
+
+                    // Before priming, accept earlier out-of-order packets and
+                    // choose the minimum sequence only when playout starts.
+                    if state.primed
+                        && state
+                            .expected
+                            .map(|expected| sequence < expected)
+                            .unwrap_or(false)
                     {
-                        continue; // late/replayed audio frame
+                        continue;
                     }
+
                     state.queue.insert(sequence, (opus, terminator));
-                    state.active = true;
-                    state.plc = 0;
+                    if !state.end_after_pcm {
+                        state.active = true;
+                    }
                     if state.first_queued.is_none() {
                         state.first_queued = Some(Instant::now());
                     }
-                    if state.expected.is_none() {
-                        state.expected = state.queue.keys().next().copied();
-                    }
+
                     while state.queue.len() > MAX_QUEUE {
                         if let Some(oldest) = state.queue.keys().next().copied() {
                             state.queue.remove(&oldest);
-                            if state.expected == Some(oldest) {
+                            if state.primed && state.expected == Some(oldest) {
                                 state.expected = state.queue.keys().next().copied();
                             }
                         } else {
@@ -573,116 +628,165 @@ fn playback_loop(
             }
         }
 
-        for v in mix.iter_mut() {
-            *v = 0;
+        for sample in mix.iter_mut() {
+            *sample = 0;
         }
 
         if deafened.load(Ordering::SeqCst) {
             for state in speakers.values_mut() {
-                state.reset_spurt();
+                state.clear_all();
             }
         } else {
             for state in speakers.values_mut() {
-                if !state.active || state.queue.is_empty() && state.expected.is_none() {
-                    continue;
-                }
-
-                if !state.primed {
+                if !state.primed && !state.queue.is_empty() {
                     let has_terminator = state.queue.values().any(|(_, term)| *term);
                     let waited_long_enough = state
                         .first_queued
                         .map(|t| t.elapsed() >= Duration::from_millis(120))
                         .unwrap_or(false);
-                    if state.queue.len() < PRIME_FRAMES
-                        && !has_terminator
-                        && !waited_long_enough
+                    if state.queue.len() >= PRIME_PACKETS
+                        || has_terminator
+                        || waited_long_enough
                     {
-                        continue;
-                    }
-                    state.primed = true;
-                    if state.expected.is_none() {
+                        state.primed = true;
                         state.expected = state.queue.keys().next().copied();
                     }
                 }
 
-                let Some(expected) = state.expected else {
-                    continue;
-                };
+                if state.primed {
+                    while state.pending_pcm.len() < FRAME_SAMPLES
+                        && !state.end_after_pcm
+                        && state.active
+                    {
+                        let Some(expected) = state.expected else {
+                            break;
+                        };
 
-                if let Some((opus, terminator)) = state.queue.remove(&expected) {
-                    state.expected = Some(expected.wrapping_add(1));
-                    state.plc = 0;
+                        if let Some((opus, terminator)) = state.queue.remove(&expected) {
+                            if opus.is_empty() {
+                                if terminator {
+                                    state.end_after_pcm = true;
+                                    state.active = false;
+                                } else {
+                                    state.expected =
+                                        Some(expected.wrapping_add(state.last_step.max(1)));
+                                }
+                                continue;
+                            }
 
-                    if !opus.is_empty() {
-                        if state.decoder.is_null() {
-                            let mut err = 0;
-                            state.decoder =
-                                unsafe { opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err) };
-                        }
-                        if !state.decoder.is_null() {
+                            if state.decoder.is_null() {
+                                let mut err = 0;
+                                state.decoder = unsafe {
+                                    opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err)
+                                };
+                            }
+                            if state.decoder.is_null() {
+                                state.finish_spurt_preserving_queue();
+                                break;
+                            }
+
                             let n = unsafe {
                                 opus_decode(
                                     state.decoder,
                                     opus.as_ptr(),
                                     opus.len() as c_int,
-                                    pcm.as_mut_ptr(),
-                                    FRAME_SAMPLES as c_int,
+                                    decode_buf.as_mut_ptr(),
+                                    MAX_OPUS_PACKET_SAMPLES as c_int,
                                     0,
                                 )
                             };
                             if n > 0 {
-                                for i in 0..(n as usize).min(FRAME_SAMPLES) {
-                                    mix[i] += i32::from(pcm[i]);
-                                }
+                                let samples = n as usize;
+                                let step = sequence_step_from_samples(samples);
+                                state.last_step = step;
+                                state.expected = Some(expected.wrapping_add(step));
+                                state.plc_10ms = 0;
+                                state
+                                    .pending_pcm
+                                    .extend(decode_buf[..samples].iter().copied());
+                            } else {
+                                // The packet occupied one normal packet slot
+                                // even if Opus rejected its payload.
+                                state.expected =
+                                    Some(expected.wrapping_add(state.last_step.max(1)));
                             }
-                        }
-                    }
 
-                    if terminator {
-                        state.reset_spurt();
-                    }
-                } else if state.active {
-                    let later_frame_exists = state
-                        .queue
-                        .keys()
-                        .next()
-                        .copied()
-                        .map(|seq| seq > expected)
-                        .unwrap_or(false);
-                    // Once primed, an absent expected slot is loss. If a later
-                    // packet is already present we know this immediately; if
-                    // the queue ran dry (for example a lost terminator), PLC is
-                    // bounded to 100 ms and then the spurt is reset.
-                    if later_frame_exists || state.queue.is_empty() {
-                        state.expected = Some(expected.wrapping_add(1));
-                        state.plc += 1;
-                        if state.plc > PLC_MAX {
-                            state.reset_spurt();
-                            continue;
-                        }
-                        if state.decoder.is_null() {
-                            let mut err = 0;
-                            state.decoder =
-                                unsafe { opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err) };
-                        }
-                        if !state.decoder.is_null() {
+                            if terminator {
+                                state.end_after_pcm = true;
+                                state.active = false;
+                            }
+                        } else {
+                            let later_frame_exists = state
+                                .queue
+                                .keys()
+                                .next()
+                                .copied()
+                                .map(|seq| seq > expected)
+                                .unwrap_or(false);
+
+                            if !later_frame_exists && !state.queue.is_empty() {
+                                break;
+                            }
+
+                            let missing_step = state.last_step.max(1);
+                            let remaining_plc =
+                                PLC_MAX_10MS.saturating_sub(state.plc_10ms) as u64;
+                            if remaining_plc == 0 {
+                                state.finish_spurt_preserving_queue();
+                                break;
+                            }
+
+                            let concealed_step = missing_step.min(remaining_plc);
+                            state.expected = Some(expected.wrapping_add(missing_step));
+                            state.plc_10ms =
+                                state.plc_10ms.saturating_add(concealed_step as u32);
+
+                            if state.decoder.is_null() {
+                                let mut err = 0;
+                                state.decoder = unsafe {
+                                    opus_decoder_create(SAMPLE_RATE, OPUS_CHANNELS, &mut err)
+                                };
+                            }
+                            if state.decoder.is_null() {
+                                state.finish_spurt_preserving_queue();
+                                break;
+                            }
+
+                            let plc_samples =
+                                concealed_step as usize * MUMBLE_SEQUENCE_SAMPLES;
                             let n = unsafe {
                                 opus_decode(
                                     state.decoder,
                                     std::ptr::null(),
                                     0,
-                                    pcm.as_mut_ptr(),
-                                    FRAME_SAMPLES as c_int,
+                                    decode_buf.as_mut_ptr(),
+                                    plc_samples as c_int,
                                     0,
                                 )
                             };
                             if n > 0 {
-                                for i in 0..(n as usize).min(FRAME_SAMPLES) {
-                                    mix[i] += i32::from(pcm[i]);
-                                }
+                                state
+                                    .pending_pcm
+                                    .extend(decode_buf[..n as usize].iter().copied());
+                            }
+
+                            if concealed_step < missing_step {
+                                state.end_after_pcm = true;
+                                state.active = false;
                             }
                         }
                     }
+                }
+
+                let samples_to_mix = FRAME_SAMPLES.min(state.pending_pcm.len());
+                for i in 0..samples_to_mix {
+                    if let Some(sample) = state.pending_pcm.pop_front() {
+                        mix[i] += i32::from(sample);
+                    }
+                }
+
+                if state.end_after_pcm && state.pending_pcm.is_empty() {
+                    state.finish_spurt_preserving_queue();
                 }
             }
         }
@@ -710,6 +814,13 @@ fn playback_loop(
         }
         // pa_simple_write blocks against the configured PulseAudio buffer.
         // Do not add a second software clock; the sink/hardware clock is the
+        // sole playout clock.
+    }
+    playback_ok.store(false, Ordering::SeqCst);
+            break;
+        }
+        // pa_simple_write blocks against the configured PulseAudio buffer.
+        // Do not add a second software clock; the sink/hardware clock is the
         // sole playout clock and therefore cannot drift against Instant.
     }
     playback_ok.store(false, Ordering::SeqCst);
@@ -725,6 +836,10 @@ fn pa_error(code: i32) -> String {
             std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned()
         }
     }
+}
+
+fn sequence_step_from_samples(samples: usize) -> u64 {
+    ((samples / MUMBLE_SEQUENCE_SAMPLES).max(1)) as u64
 }
 
 /// Encode one 20 ms mono frame (960 samples @ 48 kHz) to Opus. Each call
@@ -762,6 +877,15 @@ pub fn pcm_energy(samples: &[i16]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mumble_sequence_uses_10ms_units() {
+        assert_eq!(sequence_step_from_samples(480), 1);
+        assert_eq!(sequence_step_from_samples(960), 2);
+        assert_eq!(sequence_step_from_samples(1920), 4);
+        assert_eq!(sequence_step_from_samples(2880), 6);
+        assert_eq!(sequence_step_from_samples(5760), 12);
+    }
 
     #[test]
     fn silence_is_below_vad_threshold() {
