@@ -892,6 +892,27 @@ mod tests {
     }
 
     #[test]
+    fn tunneled_voice_is_raw_and_preserves_sequence() {
+        let packet = encode_udp_voice(0, 42, &[1, 2, 3], false);
+        let (tx, rx) = mpsc::channel();
+        let mut crypt = None;
+        assert!(handle_voice_datagram(&packet, true, &mut crypt, &tx));
+        match rx.recv_timeout(Duration::from_millis(100)).unwrap() {
+            Event::Talking {
+                sequence,
+                opus,
+                terminator,
+                ..
+            } => {
+                assert_eq!(sequence, 42);
+                assert_eq!(opus, vec![1, 2, 3]);
+                assert!(!terminator);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+    }
+
+    #[test]
     fn voice_command_packet_is_legacy_opus() {
         let pkt = encode_udp_voice(0, 1, &[9, 9, 9], true);
         match decode_udp(&pkt, true) {
