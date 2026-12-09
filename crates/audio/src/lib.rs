@@ -415,6 +415,13 @@ impl AudioEngine {
         for handle in threads.drain(..) {
             let _ = handle.join();
         }
+        // Only drain after joining: the old producer must not race a new session.
+        let captured = self.capture_rx.lock().unwrap();
+        while captured.try_recv().is_ok() {}
+        self.ptt.store(false, Ordering::SeqCst);
+        self.capture_ok.store(false, Ordering::SeqCst);
+        self.playback_ok.store(false, Ordering::SeqCst);
+        self.mic_talking.store(false, Ordering::SeqCst);
         let (tx, rx) = mpsc::channel();
         *self.play_tx.lock().unwrap() = tx;
         *self.play_rx.lock().unwrap() = Some(rx);
@@ -980,6 +987,18 @@ pub fn pcm_energy(samples: &[i16]) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_clears_pending_capture_and_pressed_ptt() {
+        let audio = AudioEngine::new();
+        audio.set_ptt(true);
+        audio.capture_tx.send(EncodedFrame {
+            opus: vec![1], terminator: false, sequence_span: 2,
+        }).unwrap();
+        audio.stop();
+        assert!(audio.take_captured().is_empty());
+        assert!(!audio.ptt.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn plc_requests_only_standard_opus_frame_lengths() {

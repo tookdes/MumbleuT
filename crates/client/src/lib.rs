@@ -280,6 +280,7 @@ impl App {
                         inner.error = reason;
                         inner.live = None;
                         inner.talking.clear();
+                        inner.ptt = false;
                         stop_audio = true;
                     }
                 }
@@ -527,6 +528,7 @@ impl App {
             let mut inner = self.inner.lock().unwrap();
             inner.generation = inner.generation.wrapping_add(1);
             inner.status = ConnStatus::Disconnected;
+            inner.ptt = false;
             inner.talking.clear();
             inner.live.take()
         };
