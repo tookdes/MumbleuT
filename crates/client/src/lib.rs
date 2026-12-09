@@ -254,7 +254,19 @@ impl App {
                     inner.session = session;
                     inner.welcome = welcome;
                     inner.error.clear();
-                    start_audio = true;
+                    // Mumble sends the initial user list before ServerSync identifies us.
+                    let own = inner.users.get(&session);
+                    let channel = own.and_then(|u| u.channel_id).unwrap_or(0);
+                    mute_audio = own.and_then(|u| u.self_mute);
+                    deaf_audio = own.and_then(|u| u.self_deaf);
+                    inner.current_channel = channel;
+                    if let Some(v) = mute_audio {
+                        inner.self_mute = v;
+                    }
+                    if let Some(v) = deaf_audio {
+                        inner.self_deaf = v;
+                    }
+                    start_audio = !inner.mock;
                 }
                 Event::Rejected { reason } | Event::Disconnected { reason } => {
                     if inner.status == ConnStatus::Untrusted
@@ -272,7 +284,13 @@ impl App {
                     }
                 }
                 Event::ChannelState(ch) => {
-                    inner.channels.insert(ch.channel_id, ch);
+                    let entry = inner.channels.entry(ch.channel_id).or_default();
+                    entry.channel_id = ch.channel_id;
+                    if ch.parent.is_some() { entry.parent = ch.parent; }
+                    if ch.name.is_some() { entry.name = ch.name; }
+                    if ch.description.is_some() { entry.description = ch.description; }
+                    if ch.temporary.is_some() { entry.temporary = ch.temporary; }
+                    if ch.position.is_some() { entry.position = ch.position; }
                 }
                 Event::ChannelRemove { channel_id } => {
                     inner.channels.remove(&channel_id);
@@ -284,7 +302,7 @@ impl App {
                             ..UserState::default()
                         });
                         merge_user(entry, &user);
-                        if session == inner.session {
+                        if inner.status == ConnStatus::Connected && session == inner.session {
                             if let Some(channel) = user.channel_id {
                                 inner.current_channel = channel;
                             }
@@ -333,9 +351,6 @@ impl App {
                 Event::Error { message } => inner.error = message,
             }
         }
-        if start_audio {
-            self.audio.start();
-        }
         if stop_audio {
             self.audio.stop();
         }
@@ -344,6 +359,9 @@ impl App {
         }
         if let Some(v) = deaf_audio {
             self.audio.set_deafened(v);
+        }
+        if start_audio {
+            self.audio.start();
         }
         if let Some((session, sequence, opus, terminator)) = remote {
             self.audio.push_remote(session, sequence, opus, terminator);
@@ -1016,6 +1034,43 @@ mod tests {
         assert_eq!(app.snapshot()["pttMode"], "vad");
         app.patch_settings(&serde_json::json!({ "pttMode": "bogus" }));
         assert_eq!(app.snapshot()["pttMode"], "ptt");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn partial_channel_update_preserves_tree_and_accepts_explicit_defaults() {
+        let (app, dir) = tmp_app();
+        app.handle_event(Event::ChannelState(ChannelState {
+            channel_id: 8, parent: Some(2), name: Some("Meeting".into()),
+            temporary: Some(true), position: Some(3), ..ChannelState::default()
+        }));
+        let patch = ChannelState {
+            channel_id: 8, description: Some("agenda".into()),
+            temporary: Some(false), position: Some(0), ..ChannelState::default()
+        };
+        app.handle_event(Event::ChannelState(ChannelState::decode(&patch.encode())));
+        let inner = app.inner.lock().unwrap();
+        let channel = &inner.channels[&8];
+        assert_eq!((channel.parent, channel.name.as_deref()), (Some(2), Some("Meeting")));
+        assert_eq!(channel.description.as_deref(), Some("agenda"));
+        assert_eq!((channel.temporary, channel.position), (Some(false), Some(0)));
+        drop(inner);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn server_sync_applies_our_earlier_user_state() {
+        let (app, dir) = tmp_app();
+        app.inner.lock().unwrap().status = ConnStatus::Connecting;
+        app.handle_event(Event::UserState(UserState {
+            session: Some(42), channel_id: Some(7), self_mute: Some(true),
+            self_deaf: Some(true), ..UserState::default()
+        }));
+        app.handle_event(Event::Connected { session: 42, welcome: String::new(), max_bandwidth: 0 });
+        let snap = app.snapshot();
+        assert_eq!(snap["currentChannel"], 7);
+        assert_eq!(snap["selfMute"], true);
+        assert_eq!(snap["selfDeaf"], true);
         let _ = std::fs::remove_dir_all(dir);
     }
 

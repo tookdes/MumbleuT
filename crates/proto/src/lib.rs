@@ -225,8 +225,8 @@ pub struct ChannelState {
     pub parent: Option<u32>,
     pub name: Option<String>,
     pub description: Option<String>,
-    pub temporary: bool,
-    pub position: i32,
+    pub temporary: Option<bool>,
+    pub position: Option<i32>,
 }
 
 impl ChannelState {
@@ -242,13 +242,13 @@ impl ChannelState {
         if let Some(description) = &self.description {
             encode_string(5, description, &mut out);
         }
-        if self.temporary {
-            encode_bool(8, true, &mut out);
+        if let Some(temporary) = self.temporary {
+            encode_bool(8, temporary, &mut out);
         }
-        if self.position != 0 {
+        if let Some(position) = self.position {
             // Mumble.proto declares position as int32 (not sint32), so negative
             // values use protobuf's sign-extended varint representation.
-            encode_varint_field(9, self.position as i64 as u64, &mut out);
+            encode_varint_field(9, position as i64 as u64, &mut out);
         }
         out
     }
@@ -261,8 +261,8 @@ impl ChannelState {
                 2 => msg.parent = Some(field.varint() as u32),
                 3 => msg.name = Some(field.string()),
                 5 => msg.description = Some(field.string()),
-                8 => msg.temporary = field.varint() != 0,
-                9 => msg.position = field.varint() as u32 as i32,
+                8 => msg.temporary = Some(field.varint() != 0),
+                9 => msg.position = Some(field.varint() as u32 as i32),
                 _ => {}
             }
         }
@@ -627,8 +627,8 @@ mod tests {
             parent: Some(0),
             name: Some("Root".into()),
             description: Some("lobby".into()),
-            temporary: false,
-            position: -2,
+            temporary: Some(false),
+            position: Some(-2),
         };
         assert_eq!(channel, ChannelState::decode(&channel.encode()));
 
